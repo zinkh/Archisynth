@@ -19,6 +19,7 @@ import {
   CalibratedMatch,
   fitDominantScenePlane,
   MultiViewTrack,
+  pairFocalPx,
   poseToExtrinsics,
   reconstructSfMScene,
   refinePoint3D,
@@ -249,15 +250,12 @@ export function solveWithManualTiePoints(
       };
     });
 
-    const avgFov = (pI.pose.fov + pJ.pose.fov) * 0.5;
-    const avgAsp = (pI.pose.aspect + pJ.pose.aspect) * 0.5;
     const minIn = Math.min(4, calMatches.length);
     const verified = verifyPairGeometry(
       edge.i,
       edge.j,
       calMatches,
-      avgFov,
-      avgAsp,
+      pairFocalPx(pI.pose, pJ.pose),
       minIn,
       dataset.captureMode === 'panorama'
     );
@@ -268,12 +266,11 @@ export function solveWithManualTiePoints(
       verifiedPairs.push({
         i: edge.i,
         j: edge.j,
-        model: 'homography',
+        model: 'rotation',
         inliers: calMatches,
         Rji: [1, 0, 0, 0, 1, 0, 0, 0, 1],
         tji: [0, 0, 0],
         medianParallaxDeg: 0,
-        homographyRatio: 1,
         medianErrorPx: 0,
       });
     }
@@ -308,9 +305,7 @@ export function solveWithManualTiePoints(
         return { idxA: 20000 + idx, idxB: 20000 + idx, uA, vA, uB, vB, xA, yA, xB, yB };
       });
 
-      const avgFov = (pI.pose.fov + pJ.pose.fov) * 0.5;
-      const avgAsp = (pI.pose.aspect + pJ.pose.aspect) * 0.5;
-      const verified = verifyPairGeometry(i, j, calMatches, avgFov, avgAsp, 6, dataset.captureMode === 'panorama');
+      const verified = verifyPairGeometry(i, j, calMatches, pairFocalPx(pI.pose, pJ.pose), 6, dataset.captureMode === 'panorama');
       if (verified) {
         verifiedPairs.push(verified);
         for (const m of verified.inliers) {

@@ -202,7 +202,7 @@ export const DeepZoomViewer: React.FC<DeepZoomViewerProps> = ({
         {/* Overlapping Feature Points (Simulated SIFT/Harris Interest Points) */}
         {showKeypoints && (
           <div className="absolute inset-0 pointer-events-none">
-            {photo.keypoints.map((kp, idx) => (
+            {photo.keypoints.slice(0, 400).map((kp, idx) => (
               <div
                 key={idx}
                 className="absolute w-2 h-2 -ml-1 -mt-1 rounded-full border border-emerald-400/80 bg-emerald-400/30"

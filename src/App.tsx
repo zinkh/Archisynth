@@ -157,11 +157,23 @@ export default function App() {
         showToast(`Added photos & updated "${newSynth.title}" (${newSynth.photos.length} total)`);
       }
     }
+    const placed = newSynth.stats.registeredCount ?? newSynth.photos.length;
+    if (placed < newSynth.photos.length) {
+      showToast(
+        placed === 0
+          ? 'No overlap found between these photos. Take them closer together, with about 70% in common.'
+          : `${placed}/${newSynth.photos.length} photos placed. The others overlap too little and stay hidden in 3D.`
+      );
+    }
   };
 
   // Re-run Neural AI Matching directly on the active project without re-uploading photos
   const handleNeuralRematch = useCallback(async () => {
     if (isRematching || !currentDataset || currentDataset.photos.length < 2) return;
+    if (currentDataset.lidar) {
+      showToast('Photos are already placed on the LiDAR scan. Add overlapping photos to place more.');
+      return;
+    }
     setIsRematching(true);
     setToastMessage(`Analyzing ${currentDataset.photos.length} photos with Neural AI Matcher...`);
 
@@ -206,6 +218,15 @@ export default function App() {
     },
     [currentDataset, savedProjectIds, showToast]
   );
+
+  const handleOpenManualMatch = useCallback(() => {
+    if (currentDataset.lidar) {
+      // Solving from tie-points alone would discard the scan and its real dimensions
+      showToast('Manual tie-points are not available on a project placed on a LiDAR scan.');
+      return;
+    }
+    setIsManualMatchOpen(true);
+  }, [currentDataset, showToast]);
 
   const handleSelectPhoto = useCallback((index: number) => {
     setActivePhotoIndex(index);
@@ -278,7 +299,7 @@ export default function App() {
         onSelectDataset={handleSelectDataset}
         onOpenUploadModal={handleOpenNewUpload}
         onOpenAddPhotos={handleOpenAddPhotos}
-        onOpenManualMatch={() => setIsManualMatchOpen(true)}
+        onOpenManualMatch={handleOpenManualMatch}
         onSaveProject={handleSaveProject}
         onDeleteProject={handleDeleteProject}
         onNeuralRematch={handleNeuralRematch}
@@ -304,7 +325,7 @@ export default function App() {
             allPhotos={currentDataset.photos}
             tiePoints={currentDataset.tiePoints}
             onSelectPhoto={handleSelectPhoto}
-            onOpenManualMatch={() => setIsManualMatchOpen(true)}
+            onOpenManualMatch={handleOpenManualMatch}
             onExit={() => setViewMode('3d')}
           />
         ) : viewMode === 'wall' ? (

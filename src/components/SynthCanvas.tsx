@@ -5,7 +5,7 @@
 
 import React, { useEffect, useRef, useState } from 'react';
 import * as THREE from 'three';
-import { NavigationTool, SynthDataset, ViewMode } from '../types/synth';
+import { NavigationTool, SynthDataset, SynthPhoto, ViewMode } from '../types/synth';
 import { audio } from '../utils/audio';
 import { triangulateManualTiePoints } from '../utils/manualTiePointSolver';
 
@@ -73,6 +73,13 @@ function projectUvOntoScenePlane(
   return out.copy(camPos).addScaledVector(_rayTmp, t);
 }
 
+/**
+ * Whether a photo has a real position in the scene. Built-in demos carry no registration status and
+ * count as placed. When nothing could be placed, all photos keep their default layout.
+ */
+const isPlaced = (dataset: SynthDataset, photo: SynthPhoto) =>
+  photo.registered !== false || !dataset.photos.some((p) => p.registered);
+
 export const SynthCanvas: React.FC<SynthCanvasProps> = ({
   dataset,
   activePhotoIndex,
@@ -127,6 +134,7 @@ export const SynthCanvas: React.FC<SynthCanvasProps> = ({
       quadGeo: THREE.PlaneGeometry;
       baseWorldPos: Float32Array;
       borderLine: THREE.Line;
+      frustumLines: THREE.LineSegments;
       quadMat: THREE.MeshBasicMaterial;
       borderMat: THREE.LineBasicMaterial;
       frustumMat: THREE.LineBasicMaterial;
@@ -248,7 +256,11 @@ export const SynthCanvas: React.FC<SynthCanvasProps> = ({
       v.camMarkerMat.color.setHex(isActive ? 0xf59e0b : isNeighbor ? 0x22d3ee : 0x64748b);
       v.camMarkerMat.opacity = isNeighbor ? 0.85 : 0.35;
       // Hide the active camera's own marker sphere so it never sits directly inside the viewer lens
-      v.camMarkerMesh.visible = !isActive;
+      const placed = p ? isPlaced(dataset, p) : true;
+      v.camMarkerMesh.visible = !isActive && placed;
+      // An unplaced photo has no true position: show it only while it is selected
+      v.quadMesh.visible = v.borderLine.visible = placed || isActive;
+      v.frustumLines.visible = placed;
     });
 
     // Rebuild overlap connection lines, matched correspondence tie-lines, and compact navigation arrows
@@ -574,9 +586,13 @@ export const SynthCanvas: React.FC<SynthCanvasProps> = ({
         opacity: isActive ? 0.94 : isNeighbor ? 0.62 : 0.22,
         side: THREE.DoubleSide,
         depthWrite: false,
+        // The scan has points on both sides of the photo plane: draw photos over it to avoid speckles
+        depthTest: !dataset.lidar,
       });
 
       const quadMesh = new THREE.Mesh(quadGeo, quadMat);
+      quadMesh.renderOrder = dataset.lidar ? 1 : 0;
+      quadMesh.visible = isActive || isPlaced(dataset, photo);
       // Mesh vertices are already in world coordinates -> identity transform!
       quadMesh.position.set(0, 0, 0);
       quadMesh.userData = { photoIndex: idx, type: 'photo' };
@@ -598,6 +614,7 @@ export const SynthCanvas: React.FC<SynthCanvasProps> = ({
         opacity: isActive ? 0.95 : isNeighbor ? 0.75 : 0.25,
       });
       const borderLine = new THREE.Line(borderGeo, borderMat);
+      borderLine.visible = quadMesh.visible;
       photoGroup.add(borderLine);
 
       // Wireframe Frustum Pyramid lines (from camera center C straight to the 4 real scene-plane corners!)
@@ -612,7 +629,9 @@ export const SynthCanvas: React.FC<SynthCanvasProps> = ({
         transparent: true,
         opacity: isActive ? 0.8 : isNeighbor ? 0.35 : 0.12,
       });
-      photoGroup.add(new THREE.LineSegments(frustumGeo, frustumMat));
+      const frustumLines = new THREE.LineSegments(frustumGeo, frustumMat);
+      frustumLines.visible = isPlaced(dataset, photo);
+      photoGroup.add(frustumLines);
 
       // Compact sleek Camera station marker sphere (hidden on active camera)
       const camMarkerGeo = new THREE.SphereGeometry(0.048, 10, 10);
@@ -623,7 +642,7 @@ export const SynthCanvas: React.FC<SynthCanvasProps> = ({
       });
       const camMarker = new THREE.Mesh(camMarkerGeo, camMarkerMat);
       camMarker.position.copy(camPos);
-      camMarker.visible = !isActive;
+      camMarker.visible = !isActive && isPlaced(dataset, photo);
       camMarker.userData = { photoIndex: idx, type: 'camera' };
       photoGroup.add(camMarker);
       interactiveMeshes.current.set(camMarker, idx);
@@ -633,6 +652,7 @@ export const SynthCanvas: React.FC<SynthCanvasProps> = ({
         quadGeo,
         baseWorldPos,
         borderLine,
+        frustumLines,
         quadMat,
         borderMat,
         frustumMat,
@@ -1235,7 +1255,9 @@ export const SynthCanvas: React.FC<SynthCanvasProps> = ({
     }
 
     raycaster.current.setFromCamera(mouse.current, cameraRef.current);
-    const intersects = raycaster.current.intersectObjects(interactiveListRef.current, false);
+    const intersects = raycaster.current
+      .intersectObjects(interactiveListRef.current, false)
+      .filter((hit) => hit.object.visible);
 
     if (intersects.length > 0) {
       const idx = interactiveMeshes.current.get(intersects[0].object);
@@ -1279,7 +1301,9 @@ export const SynthCanvas: React.FC<SynthCanvasProps> = ({
 
     if (wasLeftClick && !wasDragging && cameraRef.current && viewModeRef.current !== 'pointcloud') {
       raycaster.current.setFromCamera(mouse.current, cameraRef.current);
-      const intersects = raycaster.current.intersectObjects(interactiveListRef.current, false);
+      const intersects = raycaster.current
+      .intersectObjects(interactiveListRef.current, false)
+      .filter((hit) => hit.object.visible);
 
       if (intersects.length > 0) {
         const idx = interactiveMeshes.current.get(intersects[0].object);
@@ -1294,7 +1318,9 @@ export const SynthCanvas: React.FC<SynthCanvasProps> = ({
   const handleDoubleClick = () => {
     if (cameraRef.current && onDoublePhotoClick) {
       raycaster.current.setFromCamera(mouse.current, cameraRef.current);
-      const intersects = raycaster.current.intersectObjects(interactiveListRef.current, false);
+      const intersects = raycaster.current
+      .intersectObjects(interactiveListRef.current, false)
+      .filter((hit) => hit.object.visible);
       if (intersects.length > 0) {
         const idx = interactiveMeshes.current.get(intersects[0].object);
         if (idx !== undefined) {

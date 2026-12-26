@@ -213,9 +213,15 @@ export const SynthHUD: React.FC<SynthHUDProps> = ({
                       ? 'text-amber-300'
                       : 'text-rose-400'
               }`}
-              title="True RMS pixel reprojection error (at 1200px width)"
+              title={
+                currentDataset.lidar
+                  ? 'Median distance between photo details and the LiDAR scan, on points left out of the computation'
+                  : 'True RMS pixel reprojection error (at 1200px width)'
+              }
             >
-              RMS {currentDataset.stats.reprojectionError}
+              {currentDataset.lidar
+                ? `LiDAR ±${(currentDataset.lidar.controlErrorM * 100).toFixed(1)} cm`
+                : `RMS ${currentDataset.stats.reprojectionError}`}
             </span>
             <span className="hidden 2xl:inline">·</span>
             <div className="hidden 2xl:flex items-center gap-1 capitalize text-slate-300">

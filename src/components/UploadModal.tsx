@@ -19,6 +19,7 @@ import {
   MoveRight,
   Maximize2,
   Network,
+  ScanLine,
   Brain,
   AlertCircle,
 } from 'lucide-react';
@@ -38,6 +39,7 @@ export const UploadModal: React.FC<UploadModalProps> = ({
 }) => {
   const fileInputRef = useRef<HTMLInputElement>(null);
   const [selectedFiles, setSelectedFiles] = useState<File[]>([]);
+  const [scanFile, setScanFile] = useState<File | null>(null);
   const [synthTitle, setSynthTitle] = useState<string>('My Custom Photogrammetry Synth');
   const [captureMode, setCaptureMode] = useState<CaptureMode>('wall');
   const [matcherEngine, setMatcherEngine] = useState<MatcherEngine>('local');
@@ -61,43 +63,46 @@ export const UploadModal: React.FC<UploadModalProps> = ({
   useEffect(() => {
     if (!isOpen) return;
     setSelectedFiles([]);
+    setScanFile(null);
     setIsProcessing(false);
     setErrorMessage(null);
     setProgressState({ step: 'detecting', percent: 0, message: '' });
     if (targetProject) {
       setSynthTitle(targetProject.title);
       setCaptureMode(targetProject.captureMode);
-      setMatcherEngine(targetProject.matcherEngine || 'neural');
+      setMatcherEngine(targetProject.matcherEngine || 'local');
       setAutoSave(true);
     } else {
       setSynthTitle('My Custom Photogrammetry Synth');
       setCaptureMode('freeform');
-      setMatcherEngine('neural');
+      setMatcherEngine('local');
       setAutoSave(true);
     }
   }, [isOpen, targetProject]);
 
   if (!isOpen) return null;
 
-  const handleFileChange = (e: React.ChangeEvent<HTMLInputElement>) => {
-    if (e.target.files && e.target.files.length > 0) {
-      const filesArray = Array.from(e.target.files);
-      setSelectedFiles(filesArray);
+  /** Sorts dropped or browsed files into photos and a LiDAR scan. */
+  const addFiles = (files: File[]) => {
+    const scan = files.find((f) => /\.ply$/i.test(f.name));
+    const images = files.filter((f) => f.type.startsWith('image/'));
+    if (scan) setScanFile(scan);
+    if (images.length > 0) setSelectedFiles(images);
+    if (scan || images.length > 0) {
+      setErrorMessage(null);
       audio.playKeypointChirp();
     }
   };
 
+  const handleFileChange = (e: React.ChangeEvent<HTMLInputElement>) => {
+    addFiles(Array.from(e.target.files ?? []));
+    // Lets the same file be picked again after it was removed
+    e.target.value = '';
+  };
+
   const handleDrop = (e: React.DragEvent<HTMLDivElement>) => {
     e.preventDefault();
-    if (e.dataTransfer.files && e.dataTransfer.files.length > 0) {
-      const filesArray = Array.from(e.dataTransfer.files).filter((f) =>
-        f.type.startsWith('image/')
-      );
-      if (filesArray.length > 0) {
-        setSelectedFiles(filesArray);
-        audio.playKeypointChirp();
-      }
-    }
+    addFiles(Array.from(e.dataTransfer.files ?? []));
   };
 
   const handleDragOver = (e: React.DragEvent<HTMLDivElement>) => {
@@ -165,7 +170,8 @@ export const UploadModal: React.FC<UploadModalProps> = ({
             audio.playKeypointChirp();
           }
         },
-        activeEngine
+        activeEngine,
+        scanFile ?? (targetProject?.lidar ? targetProject : null)
       );
 
       const finalSynth: SynthDataset = targetProject
@@ -175,9 +181,9 @@ export const UploadModal: React.FC<UploadModalProps> = ({
             title: synthTitle.trim() || targetProject.title,
             location: synth.location !== 'User Capture Session' ? synth.location : targetProject.location,
             description:
-              activeEngine === 'neural'
+              activeEngine === 'neural' || synth.lidar
                 ? synth.description
-                : `Updated project (${filesToProcess.length} total photos) using illumination-normalized gradient matching.`,
+                : `Updated project (${filesToProcess.length} total photos) using SIFT matching.`,
           }
         : synth;
 
@@ -379,7 +385,7 @@ export const UploadModal: React.FC<UploadModalProps> = ({
                     </span>
                   </div>
                   <div className="text-[10px] text-slate-400 mt-0.5">
-                    SIFT-like descriptors, Homography/Essential RANSAC, triangulation &amp; LM Bundle Adjustment
+                    SIFT matching, EXIF focal length, triangulation &amp; Bundle Adjustment
                   </div>
                 </div>
               </button>
@@ -409,7 +415,7 @@ export const UploadModal: React.FC<UploadModalProps> = ({
           {!isProcessing ? (
             <div>
               <label className="block text-xs font-semibold text-slate-300 mb-1.5">
-                Source Photographs ({selectedFiles.length} loaded)
+                Source Photographs ({selectedFiles.length} loaded{scanFile ? ', 1 LiDAR scan' : ''})
               </label>
 
               <div
@@ -422,7 +428,7 @@ export const UploadModal: React.FC<UploadModalProps> = ({
                   ref={fileInputRef}
                   type="file"
                   multiple
-                  accept="image/*"
+                  accept="image/*,.ply"
                   onChange={handleFileChange}
                   className="hidden"
                 />
@@ -436,6 +442,9 @@ export const UploadModal: React.FC<UploadModalProps> = ({
                 </div>
                 <p className="text-xs text-slate-400 mt-1">
                   Supports JPG, PNG photos taken from multiple angles (minimum 3 photos recommended)
+                </p>
+                <p className="text-xs text-slate-400 mt-1">
+                  Add a coloured LiDAR scan (PLY, in metres) to place the photos on it at real scale
                 </p>
 
                 {/* Instant preset loader if user wants sample photos */}
@@ -453,6 +462,21 @@ export const UploadModal: React.FC<UploadModalProps> = ({
                   </button>
                 </div>
               </div>
+
+              {scanFile && (
+                <div className="mt-3 inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-slate-900 border border-cyan-500/30 text-[11px] text-cyan-200">
+                  <ScanLine className="w-3 h-3" />
+                  <span className="max-w-[240px] truncate">{scanFile.name}</span>
+                  <button
+                    type="button"
+                    onClick={() => setScanFile(null)}
+                    aria-label="Remove LiDAR scan"
+                    className="p-0.5 rounded hover:bg-slate-800"
+                  >
+                    <X className="w-3 h-3" />
+                  </button>
+                </div>
+              )}
 
               {/* Selected Files Preview Strip */}
               {selectedFiles.length > 0 && (
@@ -501,7 +525,7 @@ export const UploadModal: React.FC<UploadModalProps> = ({
                   1. Feature Points
                 </div>
                 <div className={`p-2 rounded-lg border ${progressState.step === 'matching' ? 'border-cyan-400 bg-cyan-500/10 text-white' : 'border-white/5 text-slate-500'}`}>
-                  {matcherEngine === 'neural' ? '2. Neural AI Matching' : '2. Gradient Matching'}
+                  {matcherEngine === 'neural' ? '2. Neural AI Matching' : '2. SIFT Matching'}
                 </div>
                 <div className={`p-2 rounded-lg border ${progressState.step === 'triangulating' ? 'border-emerald-400 bg-emerald-500/10 text-white' : 'border-white/5 text-slate-500'}`}>
                   3. 3D Triangulation
