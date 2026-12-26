@@ -5,10 +5,10 @@
  * Real Structure-from-Motion (SfM) & Photogrammetry Engine:
  * - Calibrated pinhole camera model with proper SO(3) rotation matrices (positive-Z CV frame)
  * - Exact Homography (normalized DLT + 4-pt RANSAC) & Essential Matrix (normalized 8-pt + RANSAC)
- * - Exact E -> (R, t) decomposition with cheirality test & H -> R polar decomposition
+ * - Exact E -> (R, t) decomposition with cheirality test, planar H -> (R, t) decomposition & pure-rotation test
  * - Multi-view feature track union-find builder
  * - Auto-detected Pure-Rotation (Panorama) spherical Bundle Adjustment (no forced nodal separation!)
- * - Incremental 3D SfM (seed triangulation -> PnP/DLT pose init + LM refinement -> track triangulation)
+ * - Incremental 3D SfM (seed triangulation -> P3P pose init + LM refinement -> track triangulation)
  * - Full Global Levenberg-Marquardt Bundle Adjustment with exact Schur complement & Huber loss
  * - Dominant 3D scene-plane RANSAC fitting per photo (for true Photosynth wall projection)
  * - Real RMS reprojection error in pixels (zero hardcoded or fabricated formulas)
@@ -57,16 +57,17 @@ export interface CalibratedMatch {
 export interface VerifiedPair {
   i: number;
   j: number;
-  model: 'homography' | 'essential';
+  /** 'rotation': same viewpoint (panorama). 'translation': the camera moved, even in front of a flat wall. */
+  model: 'rotation' | 'translation';
   inliers: CalibratedMatch[];
   /** Relative rotation R_ji such that p_j ~ R_ji * p_i (for pure rotation or essential) */
   Rji: Mat3;
   /** Relative unit translation direction t_ji (in frame j) such that p_j ~ R_ji * p_i + t_ji */
   tji: Vec3;
-  /** Median triangulation angle in degrees when decomposed with E */
+  /** Second motion that fits equally well when the matched points lie on a single plane */
+  alternative?: { Rji: Mat3; tji: Vec3 };
+  /** Median triangulation angle in degrees (0 for a pure rotation) */
   medianParallaxDeg: number;
-  /** Fraction of essential inliers also explained by homography */
-  homographyRatio: number;
   /** Median symmetric transfer / Sampson error in reference pixels */
   medianErrorPx: number;
 }
@@ -814,252 +815,499 @@ function hasGoodSpatialSpread(matches: CalibratedMatch[]): boolean {
   return stdA > 0.045 && stdB > 0.045;
 }
 
+interface RelativePose {
+  R: Mat3;
+  /** Unit translation: p_B ~ R * p_A + t */
+  t: Vec3;
+}
+
+/** Mean focal length of two photos, in reference pixels. */
+export function pairFocalPx(a: CameraPose, b: CameraPose): number {
+  return (focalFromPose(a.fov, a.aspect) + focalFromPose(b.fov, b.aspect)) * 0.5;
+}
+
+/** Number of RANSAC draws needed to pick one clean sample with 99.9 % probability. */
+function ransacIterations(inlierRatio: number, sampleSize: number, max: number): number {
+  const clean = Math.pow(inlierRatio, sampleSize);
+  if (clean >= 0.999) return 1;
+  return clean < 1e-9 ? max : Math.min(max, Math.ceil(Math.log(0.001) / Math.log(1 - clean)));
+}
+
+function rotationErrorPx(R: Mat3, m: CalibratedMatch, focal: number): number {
+  const p = mat3Vec(R, [m.xA, m.yA, 1]);
+  if (p[2] <= 1e-6) return 1e6;
+  return Math.hypot(p[0] / p[2] - m.xB, p[1] / p[2] - m.yB) * focal;
+}
+
+/** Best rotation aligning the viewing rays of two photos (Kabsch), re-fitted on its own inliers. */
+function fitPureRotation(
+  matches: CalibratedMatch[],
+  seed: CalibratedMatch[],
+  focal: number,
+  threshPx: number
+): { R: Mat3; inliers: CalibratedMatch[] } {
+  let R = mat3Identity();
+  let inliers = seed;
+  for (let round = 0; round < 5 && inliers.length >= 3; round++) {
+    const M: Mat3 = [0, 0, 0, 0, 0, 0, 0, 0, 0];
+    for (const m of inliers) {
+      const a = vecNormalize([m.xA, m.yA, 1]);
+      const b = vecNormalize([m.xB, m.yB, 1]);
+      for (let r = 0; r < 3; r++) for (let c = 0; c < 3; c++) M[r * 3 + c] += b[r] * a[c];
+    }
+    R = closestSO3(M);
+    inliers = matches.filter((m) => rotationErrorPx(R, m, focal) < threshPx);
+  }
+  return { R, inliers };
+}
+
 /**
- * Verifies a candidate pair of calibrated matches using BOTH Homography RANSAC and Essential Matrix RANSAC.
- * Strictly rejects unrelated pairs with too few geometrically consistent inliers.
+ * Camera motions that explain a homography induced by a plane: H ~ R + t * n^T (Zhang & Hanson).
+ * A single planar facade seen from two viewpoints admits up to two valid motions.
+ */
+function decomposePlanarHomography(H: Mat3, inliers: CalibratedMatch[]): RelativePose[] {
+  const { sigma } = svd3x3(H);
+  if (sigma[1] < 1e-9) return [];
+  let Hn = H.map((v) => v / sigma[1]) as Mat3;
+  const m0 = inliers[0];
+  if (vecDot(mat3Vec(Hn, [m0.xA, m0.yA, 1]), [m0.xB, m0.yB, 1]) < 0) Hn = Hn.map((v) => -v) as Mat3;
+
+  const { vectors, values } = jacobiEigenSymmetric(mat3Mul(mat3T(Hn), Hn) as number[], 3);
+  const [s3, , s1] = values;
+  if (s1 - s3 < 1e-7) return [];
+  const column = (c: number): Vec3 => [vectors[c], vectors[3 + c], vectors[6 + c]];
+  const v1 = column(2);
+  const v2 = column(1);
+  const v3 = column(0);
+  const a = Math.sqrt(Math.max(0, 1 - s3));
+  const b = Math.sqrt(Math.max(0, s1 - 1));
+  const c = 1 / Math.sqrt(s1 - s3);
+
+  const motions: RelativePose[] = [];
+  for (const sign of [1, -1]) {
+    // u spans, with v2, the plane directions whose length H preserves
+    const u = vecScale(vecAdd(vecScale(v1, a), vecScale(v3, sign * b)), c);
+    let n = vecCross(v2, u);
+    const Hv2 = mat3Vec(Hn, v2);
+    const Hu = mat3Vec(Hn, u);
+    const Hc = vecCross(Hv2, Hu);
+    const U: Mat3 = [v2[0], v2[1], v2[2], u[0], u[1], u[2], n[0], n[1], n[2]];
+    const W: Mat3 = [Hv2[0], Hu[0], Hc[0], Hv2[1], Hu[1], Hc[1], Hv2[2], Hu[2], Hc[2]];
+    const R = closestSO3(mat3Mul(W, U));
+    let t = vecSub(mat3Vec(Hn, n), mat3Vec(R, n));
+    if (vecNorm(t) < 1e-6) continue;
+
+    // The plane must be in front of the first camera for the matched points
+    let front = 0;
+    for (const m of inliers) front += vecDot(n, [m.xA, m.yA, 1]) > 0 ? 1 : -1;
+    if (front < 0) {
+      n = vecScale(n, -1);
+      t = vecScale(t, -1);
+    }
+    if (Math.abs(front) < inliers.length * 0.9) continue;
+    motions.push({ R, t: vecNormalize(t) });
+  }
+  return motions;
+}
+
+function essentialFromMotion({ R, t }: RelativePose): Mat3 {
+  return mat3Mul([0, -t[2], t[1], t[2], 0, -t[0], -t[1], t[0], 0], R);
+}
+
+/** Refines a relative motion (5 degrees of freedom) on the epipolar error, with a Huber loss. */
+function refineRelativePose(init: RelativePose, matches: CalibratedMatch[], focal: number, iters = 12): RelativePose {
+  // Enough points for a stable estimate, few enough to stay fast on dense pairs
+  const stride = Math.max(1, Math.floor(matches.length / 300));
+  const pts = matches.filter((_, k) => k % stride === 0);
+  const delta = 2.0;
+
+  const apply = (pose: RelativePose, d: number[]): RelativePose => {
+    const helper: Vec3 = Math.abs(pose.t[0]) < 0.8 ? [1, 0, 0] : [0, 1, 0];
+    const e1 = vecNormalize(vecCross(pose.t, helper));
+    const e2 = vecCross(pose.t, e1);
+    return {
+      R: closestSO3(mat3Mul(rodriguesToMat3([d[0], d[1], d[2]]), pose.R)),
+      t: vecNormalize(vecAdd(pose.t, vecAdd(vecScale(e1, d[3]), vecScale(e2, d[4])))),
+    };
+  };
+  const residuals = (pose: RelativePose): number[] => {
+    const E = essentialFromMotion(pose);
+    const Et = mat3T(E);
+    return pts.map((m) => {
+      const l2 = mat3Vec(E, [m.xA, m.yA, 1]);
+      const l1 = mat3Vec(Et, [m.xB, m.yB, 1]);
+      const denom = l2[0] ** 2 + l2[1] ** 2 + l1[0] ** 2 + l1[1] ** 2;
+      return ((m.xB * l2[0] + m.yB * l2[1] + l2[2]) / Math.sqrt(denom + 1e-18)) * focal;
+    });
+  };
+  const costOf = (res: number[]) =>
+    res.reduce((sum, r) => sum + (Math.abs(r) <= delta ? 0.5 * r * r : delta * (Math.abs(r) - 0.5 * delta)), 0);
+
+  let pose = init;
+  let res = residuals(pose);
+  let cost = costOf(res);
+  let lambda = 1e-3;
+  for (let it = 0; it < iters; it++) {
+    const step = 1e-6;
+    const columns = [0, 1, 2, 3, 4].map((k) => {
+      const d = [0, 0, 0, 0, 0];
+      d[k] = step;
+      const moved = residuals(apply(pose, d));
+      return moved.map((v, idx) => (v - res[idx]) / step);
+    });
+    const A = new Float64Array(25);
+    const g = new Float64Array(5);
+    for (let r = 0; r < pts.length; r++) {
+      const w = Math.abs(res[r]) <= delta ? 1 : delta / Math.abs(res[r]);
+      for (let i = 0; i < 5; i++) {
+        g[i] -= w * columns[i][r] * res[r];
+        for (let j = 0; j < 5; j++) A[i * 5 + j] += w * columns[i][r] * columns[j][r];
+      }
+    }
+    for (let i = 0; i < 5; i++) A[i * 6] += lambda * A[i * 6] + 1e-9;
+    const d = solveLinearSystem(A, g, 5);
+    if (!d) break;
+    const candidate = apply(pose, Array.from(d));
+    const candRes = residuals(candidate);
+    const candCost = costOf(candRes);
+    if (candCost < cost) {
+      const gain = cost - candCost;
+      pose = candidate;
+      res = candRes;
+      cost = candCost;
+      lambda = Math.max(1e-7, lambda * 0.2);
+      if (gain < 1e-6 * cost) break;
+    } else {
+      lambda *= 8;
+      if (lambda > 1e6) break;
+    }
+  }
+  return pose;
+}
+
+function medianOf(values: number[]): number {
+  if (values.length === 0) return Infinity;
+  return [...values].sort((a, b) => a - b)[Math.floor(values.length / 2)];
+}
+
+/**
+ * Finds the camera motion between two photos and rejects unrelated pairs.
+ *
+ * Three explanations are compared: a pure rotation (panorama), a translation in front of a plane
+ * (facade, where the 8-point algorithm is degenerate) and a general translation. A homography alone
+ * never proves a panorama, because a flat wall seen from two places also produces one.
  */
 export function verifyPairGeometry(
   i: number,
   j: number,
   rawMatches: CalibratedMatch[],
-  fovDeg: number,
-  aspect: number,
+  focal: number,
   minInliers = 8,
-  preferHomography = false
+  forceRotation = false
 ): VerifiedPair | null {
   if (rawMatches.length < minInliers) return null;
 
-  const focal = focalFromPose(fovDeg, aspect);
   const hThreshPx = 6.0;
-  const eThreshPx = 5.5;
+  const eThreshPx = 4.0;
   const rng = makeRng(i * 73856093 + j * 19349663 + rawMatches.length);
+  const total = rawMatches.length;
 
   // 1. Homography RANSAC (4-point normalized DLT)
   let bestH: Mat3 | null = null;
-  let bestHInliers: CalibratedMatch[] = [];
-  const hIters = Math.min(260, Math.max(80, rawMatches.length * 4));
-
+  let hInliers: CalibratedMatch[] = [];
+  let hIters = 800;
   for (let it = 0; it < hIters; it++) {
-    const idxs = sampleK(rawMatches.length, 4, rng);
+    const idxs = sampleK(total, 4, rng);
     if (idxs.length < 4) break;
-    const sample = idxs.map((k) => rawMatches[k]);
-    const H = applyNormHomography(sample);
-    if (!H) continue;
-    const Hinv = inv3x3(H);
-    if (!Hinv) continue;
-
-    const inliers: CalibratedMatch[] = [];
-    for (let k = 0; k < rawMatches.length; k++) {
-      if (homographySymmetricError(H, Hinv, rawMatches[k], focal) < hThreshPx) {
-        inliers.push(rawMatches[k]);
-      }
-    }
-    if (inliers.length > bestHInliers.length) {
+    const H = applyNormHomography(idxs.map((k) => rawMatches[k]));
+    const Hinv = H ? inv3x3(H) : null;
+    if (!H || !Hinv) continue;
+    const inliers = rawMatches.filter((m) => homographySymmetricError(H, Hinv, m, focal) < hThreshPx);
+    if (inliers.length > hInliers.length) {
       bestH = H;
-      bestHInliers = inliers;
-      if (inliers.length > rawMatches.length * 0.9 && it > 35) break;
+      hInliers = inliers;
+      hIters = Math.max(20, ransacIterations(inliers.length / total, 4, 800));
+    }
+  }
+  if (bestH && hInliers.length >= 4) {
+    const refined = applyNormHomography(hInliers);
+    const inverse = refined ? inv3x3(refined) : null;
+    if (refined && inverse) {
+      const inliers = rawMatches.filter((m) => homographySymmetricError(refined, inverse, m, focal) < hThreshPx);
+      if (inliers.length >= hInliers.length) {
+        bestH = refined;
+        hInliers = inliers;
+      }
     }
   }
 
-  // Refine H on all inliers
-  let hMedianErr = Infinity;
-  if (bestH && bestHInliers.length >= 4) {
-    const Href = applyNormHomography(bestHInliers);
-    const HrefInv = Href ? inv3x3(Href) : null;
-    if (Href && HrefInv) {
-      const errs = bestHInliers.map((m) => homographySymmetricError(Href, HrefInv, m, focal));
-      errs.sort((a, b) => a - b);
-      hMedianErr = errs[Math.floor(errs.length / 2)];
-      bestH = Href;
-    }
-  }
+  // 2. Pure rotation, seeded by the homography
+  const rotation = fitPureRotation(rawMatches, hInliers, focal, hThreshPx);
+  const rotationErr = medianOf(rotation.inliers.map((m) => rotationErrorPx(rotation.R, m, focal)));
 
-  // 2. Essential Matrix RANSAC (8-point normalized algorithm)
-  let bestE: Mat3 | null = null;
-  let bestEInliers: CalibratedMatch[] = [];
-  if (rawMatches.length >= 8) {
-    const eIters = Math.min(280, Math.max(90, rawMatches.length * 4));
+  // 3. Candidate translations: 8-point RANSAC, planar decomposition, and generic starts for small sets
+  const candidates: RelativePose[] = [];
+  if (total >= 8) {
+    let bestE: Mat3 | null = null;
+    let eInliers: CalibratedMatch[] = [];
+    let eIters = 1200;
     for (let it = 0; it < eIters; it++) {
-      const idxs = sampleK(rawMatches.length, 8, rng);
+      const idxs = sampleK(total, 8, rng);
       if (idxs.length < 8) break;
-      const sample = idxs.map((k) => rawMatches[k]);
-      const E = computeEssential8(sample);
+      const E = computeEssential8(idxs.map((k) => rawMatches[k]));
       if (!E) continue;
-
-      const inliers: CalibratedMatch[] = [];
-      for (let k = 0; k < rawMatches.length; k++) {
-        if (sampsonErrorPx(E, rawMatches[k], focal) < eThreshPx) {
-          inliers.push(rawMatches[k]);
-        }
-      }
-      if (inliers.length > bestEInliers.length) {
+      const inliers = rawMatches.filter((m) => sampsonErrorPx(E, m, focal) < eThreshPx);
+      if (inliers.length > eInliers.length) {
         bestE = E;
-        bestEInliers = inliers;
-        if (inliers.length > rawMatches.length * 0.9 && it > 40) break;
+        eInliers = inliers;
+        eIters = Math.max(30, ransacIterations(inliers.length / total, 8, 1200));
+      }
+    }
+    if (bestE && eInliers.length >= 8) {
+      const refined = computeEssential8(eInliers) ?? bestE;
+      for (const E of [bestE, refined]) {
+        const motion = decomposeEssential(E, eInliers);
+        if (motion) candidates.push({ R: motion.Rji, t: motion.tji });
       }
     }
   }
+  if (bestH && hInliers.length >= 4) candidates.push(...decomposePlanarHomography(bestH, hInliers));
+  if (total >= 6 && total <= 30 && hInliers.length >= 4) {
+    for (const axis of [[1, 0, 0], [0, 1, 0], [0, 0, 1]] as Vec3[]) candidates.push({ R: rotation.R, t: axis });
+  }
 
-  // Refine E on all inliers
-  let eMedianErr = Infinity;
-  let eDecomp: ReturnType<typeof decomposeEssential> = null;
-  if (bestE && bestEInliers.length >= 8) {
-    const Eref = computeEssential8(bestEInliers);
-    if (Eref) {
-      bestE = Eref;
-      const errs = bestEInliers.map((m) => sampsonErrorPx(Eref, m, focal));
-      errs.sort((a, b) => a - b);
-      eMedianErr = errs[Math.floor(errs.length / 2)];
-      eDecomp = decomposeEssential(Eref, bestEInliers);
+  interface ScoredMotion {
+    pose: RelativePose;
+    inliers: CalibratedMatch[];
+    error: number;
+    parallax: number;
+  }
+  const scored: ScoredMotion[] = [];
+  for (const candidate of candidates) {
+    let pose = candidate;
+    let inliers = rawMatches.filter((m) => sampsonErrorPx(essentialFromMotion(pose), m, focal) < eThreshPx * 2);
+    if (inliers.length < 5) continue;
+    for (let round = 0; round < 2; round++) {
+      pose = refineRelativePose(pose, inliers, focal);
+      const E = essentialFromMotion(pose);
+      inliers = rawMatches.filter((m) => sampsonErrorPx(E, m, focal) < eThreshPx);
+      if (inliers.length < 5) break;
     }
+    if (inliers.length < Math.max(6, minInliers) || !hasGoodSpatialSpread(inliers)) continue;
+
+    // Pick the translation sign, and drop motions that put the points behind the cameras
+    const E = essentialFromMotion(pose);
+    const signed = decomposeEssential(E, inliers);
+    const checked = Math.min(inliers.length, 40);
+    if (!signed || signed.goodCount < checked * 0.75) continue;
+    scored.push({
+      pose: { R: signed.Rji, t: signed.tji },
+      inliers,
+      error: medianOf(inliers.map((m) => sampsonErrorPx(E, m, focal))),
+      parallax: signed.medianParallaxDeg,
+    });
   }
+  scored.sort((a, b) => b.inliers.length - a.inliers.length || a.error - b.error);
+  const best = scored[0];
 
-  // Reject if neither model reached minInliers with real spatial spread
-  const hOk = bestH && bestHInliers.length >= minInliers && hasGoodSpatialSpread(bestHInliers) && hMedianErr < hThreshPx;
-  const eOk = bestE && eDecomp && bestEInliers.length >= Math.max(8, minInliers) && hasGoodSpatialSpread(bestEInliers) && eMedianErr < eThreshPx;
+  const rotationOk =
+    rotation.inliers.length >= minInliers && hasGoodSpatialSpread(rotation.inliers) && rotationErr < hThreshPx * 0.6;
+  // An epipolar line constrains less than a point: demand clearly more evidence from a translation
+  const rotationExplainsAll = !best || rotation.inliers.length >= best.inliers.length * 0.85;
 
-  if (!hOk && !eOk) return null;
-
-  const homographyRatio = eOk && bestHInliers.length > 0 ? bestHInliers.length / Math.max(1, bestEInliers.length) : 1.0;
-
-  // Choose model: prefer H for pure rotation / planar walls or when H explains almost as many inliers as E
-  const useH =
-    (hOk && !eOk) ||
-    (hOk && eOk && (preferHomography || homographyRatio >= 0.88 || (eDecomp?.medianParallaxDeg ?? 0) < 1.6));
-
-  if (useH && bestH) {
-    // Polar projection H -> closest pure rotation Rji
-    const Rji = closestSO3(bestH);
+  if (rotationOk && (forceRotation || rotationExplainsAll)) {
     return {
       i,
       j,
-      model: 'homography',
-      inliers: bestHInliers,
-      Rji,
+      model: 'rotation',
+      inliers: rotation.inliers,
+      Rji: rotation.R,
       tji: [0, 0, 0],
-      medianParallaxDeg: eDecomp?.medianParallaxDeg ?? 0,
-      homographyRatio,
-      medianErrorPx: hMedianErr,
+      medianParallaxDeg: 0,
+      medianErrorPx: rotationErr,
     };
   }
+  if (!best) return null;
 
-  if (eOk && eDecomp) {
-    return {
-      i,
-      j,
-      model: 'essential',
-      inliers: bestEInliers,
-      Rji: eDecomp.Rji,
-      tji: eDecomp.tji,
-      medianParallaxDeg: eDecomp.medianParallaxDeg,
-      homographyRatio,
-      medianErrorPx: eMedianErr,
-    };
-  }
+  // Two different motions can fit a single plane equally well: keep both, a third photo decides
+  const twin = scored.find(
+    (s) =>
+      s !== best &&
+      s.inliers.length >= best.inliers.length * 0.95 &&
+      (vecDot(s.pose.t, best.pose.t) < 0.985 || rotationAngleDeg(s.pose.R, best.pose.R) > 2)
+  );
+  return {
+    i,
+    j,
+    model: 'translation',
+    inliers: best.inliers,
+    Rji: best.pose.R,
+    tji: best.pose.t,
+    alternative: twin ? { Rji: twin.pose.R, tji: twin.pose.t } : undefined,
+    medianParallaxDeg: best.parallax,
+    medianErrorPx: best.error,
+  };
+}
 
-  return null;
+/** Angle (degrees) between two rotations. */
+export function rotationAngleDeg(A: Mat3, B: Mat3): number {
+  const D = mat3Mul(A, mat3T(B));
+  return (Math.acos(Math.max(-1, Math.min(1, (D[0] + D[4] + D[8] - 1) / 2))) * 180) / Math.PI;
 }
 
 // ============================================================================
-// Camera Pose Estimation (PnP DLT + LM Refinement)
+// Camera Pose Estimation (P3P RANSAC + LM Refinement)
 // ============================================================================
 
+export interface PointObservation3D {
+  X: Vec3;
+  u: number;
+  v: number;
+  weight?: number;
+}
+
+/** Real roots of a x^4 + b x^3 + c x^2 + d x + e (Durand-Kerner). */
+function realQuarticRoots(a: number, b: number, c: number, d: number, e: number): number[] {
+  if (Math.abs(a) < 1e-12) return [];
+  const p = [b / a, c / a, d / a, e / a];
+  const re = [1, 0.4, -0.65, -0.72];
+  const im = [0, 0.9, 0.72, -0.41];
+  for (let it = 0; it < 60; it++) {
+    let change = 0;
+    for (let k = 0; k < 4; k++) {
+      let nr = 1, ni = 0;
+      for (const coef of p) {
+        const r = nr * re[k] - ni * im[k] + coef;
+        ni = nr * im[k] + ni * re[k];
+        nr = r;
+      }
+      let dr = 1, di = 0;
+      for (let m = 0; m < 4; m++) {
+        if (m === k) continue;
+        const xr = re[k] - re[m], xi = im[k] - im[m];
+        const r = dr * xr - di * xi;
+        di = dr * xi + di * xr;
+        dr = r;
+      }
+      const den = dr * dr + di * di || 1e-30;
+      const qr = (nr * dr + ni * di) / den;
+      const qi = (ni * dr - nr * di) / den;
+      re[k] -= qr;
+      im[k] -= qi;
+      change = Math.max(change, Math.abs(qr) + Math.abs(qi));
+    }
+    if (change < 1e-12) break;
+  }
+  return re.filter((_, k) => Math.abs(im[k]) < 1e-4 * Math.max(1, Math.abs(re[k])));
+}
+
 /**
- * Estimates a camera's pose (R, C) from >= 6 2D-3D correspondences using
- * linear DLT (P = K^-1 [R | t]) + RANSAC + Levenberg-Marquardt pose refinement.
+ * Camera poses seeing three known 3D points along three rays (Grunert's P3P).
+ * Works on coplanar points, unlike the linear DLT, so it can be used on facades.
  */
-function solvePnPRansac(
-  corrs: Array<{ X: Vec3; u: number; v: number; weight?: number }>,
+export function solveP3P(X: [Vec3, Vec3, Vec3], rays: [Vec3, Vec3, Vec3]): Array<{ R: Mat3; C: Vec3 }> {
+  const a2 = vecNorm(vecSub(X[1], X[2])) ** 2;
+  const b2 = vecNorm(vecSub(X[0], X[2])) ** 2;
+  const c2 = vecNorm(vecSub(X[0], X[1])) ** 2;
+  if (Math.min(a2, b2, c2) < 1e-10) return [];
+  const cosA = vecDot(rays[1], rays[2]);
+  const cosB = vecDot(rays[0], rays[2]);
+  const cosG = vecDot(rays[0], rays[1]);
+  const q = (a2 - c2) / b2;
+  const r = (a2 + c2) / b2;
+
+  const roots = realQuarticRoots(
+    (q - 1) ** 2 - ((4 * c2) / b2) * cosA ** 2,
+    4 * (q * (1 - q) * cosB - (1 - r) * cosA * cosG + ((2 * c2) / b2) * cosA ** 2 * cosB),
+    2 * (q * q - 1 + 2 * q * q * cosB ** 2 + 2 * ((b2 - c2) / b2) * cosA ** 2 -
+      4 * r * cosA * cosB * cosG + 2 * ((b2 - a2) / b2) * cosG ** 2),
+    4 * (-q * (1 + q) * cosB + ((2 * a2) / b2) * cosG ** 2 * cosB - (1 - r) * cosA * cosG),
+    (1 + q) ** 2 - ((4 * a2) / b2) * cosG ** 2
+  );
+
+  const frame = (p: [Vec3, Vec3, Vec3]): Mat3 | null => {
+    const e1 = vecSub(p[1], p[0]);
+    const n = vecCross(e1, vecSub(p[2], p[0]));
+    if (vecNorm(n) < 1e-9) return null;
+    const x = vecNormalize(e1);
+    const z = vecNormalize(n);
+    const y = vecCross(z, x);
+    return [x[0], y[0], z[0], x[1], y[1], z[1], x[2], y[2], z[2]];
+  };
+  const world = frame(X);
+  if (!world) return [];
+
+  const poses: Array<{ R: Mat3; C: Vec3 }> = [];
+  for (const v of roots) {
+    const den = 2 * (cosG - v * cosA);
+    const s1sq = b2 / (1 + v * v - 2 * v * cosB);
+    if (v <= 0 || Math.abs(den) < 1e-9 || !(s1sq > 0)) continue;
+    const u = ((q - 1) * v * v - 2 * q * cosB * v + 1 + q) / den;
+    if (u <= 0) continue;
+    const s1 = Math.sqrt(s1sq);
+    const cam: [Vec3, Vec3, Vec3] = [
+      vecScale(rays[0], s1),
+      vecScale(rays[1], u * s1),
+      vecScale(rays[2], v * s1),
+    ];
+    const local = frame(cam);
+    if (!local) continue;
+    const R = mat3Mul(local, mat3T(world));
+    poses.push({ R, C: vecSub(X[0], mat3Vec(mat3T(R), cam[0])) });
+  }
+  return poses;
+}
+
+/** Robust camera pose from 2D-3D correspondences: P3P + RANSAC, then Levenberg-Marquardt. */
+export function solvePnPRansac(
+  corrs: PointObservation3D[],
   fovDeg: number,
   aspect: number,
-  seed = 42
-): CamExtrinsics | null {
+  options: { seed?: number; threshPx?: number; maxIters?: number } = {}
+): { ext: CamExtrinsics; inliers: PointObservation3D[] } | null {
   if (corrs.length < 4) return null;
-  const focal = focalFromPose(fovDeg, aspect);
+  const { seed = 42, threshPx = 10, maxIters = 2000 } = options;
   const rng = makeRng(seed);
+  const rays = corrs.map((c): Vec3 => {
+    const [x, y] = uvToCamXY(c.u, c.v, fovDeg, aspect);
+    return vecNormalize([x, y, 1]);
+  });
+  const inliersOf = (ext: CamExtrinsics, limit: number) =>
+    corrs.filter((c) => {
+      const e = reprojectionErrorPx(ext, c.X, c.u, c.v);
+      return e !== null && e < limit;
+    });
 
-  const fitDLT = (subset: typeof corrs): CamExtrinsics | null => {
-    if (subset.length < 6) return null;
-    // Normalize 3D points for numerical conditioning
-    let cx = 0, cy = 0, cz = 0;
-    for (const c of subset) {
-      cx += c.X[0]; cy += c.X[1]; cz += c.X[2];
-    }
-    cx /= subset.length; cy /= subset.length; cz /= subset.length;
-    let md = 0;
-    for (const c of subset) md += Math.hypot(c.X[0] - cx, c.X[1] - cy, c.X[2] - cz);
-    md /= subset.length;
-    const s = md > 1e-6 ? Math.sqrt(3) / md : 1;
-
-    const A: number[] = [];
-    for (const c of subset) {
-      const Xn = (c.X[0] - cx) * s;
-      const Yn = (c.X[1] - cy) * s;
-      const Zn = (c.X[2] - cz) * s;
-      const [x, y] = uvToCamXY(c.u, c.v, fovDeg, aspect);
-      A.push(Xn, Yn, Zn, 1, 0, 0, 0, 0, -x * Xn, -x * Yn, -x * Zn, -x);
-      A.push(0, 0, 0, 0, Xn, Yn, Zn, 1, -y * Xn, -y * Yn, -y * Zn, -y);
-    }
-    const p = smallestRightSingularVec(A, subset.length * 2, 12);
-    const Mraw: Mat3 = [p[0], p[1], p[2], p[4], p[5], p[6], p[8], p[9], p[10]];
-    const tr: Vec3 = [p[3], p[7], p[11]];
-
-    // Ensure positive depth sign
-    const first = subset[0];
-    const zCheck =
-      Mraw[6] * (first.X[0] - cx) * s +
-      Mraw[7] * (first.X[1] - cy) * s +
-      Mraw[8] * (first.X[2] - cz) * s +
-      tr[2];
-    const sign = zCheck < 0 ? -1 : 1;
-    const M: Mat3 = Mraw.map((v) => v * sign) as Mat3;
-    const { sigma } = svd3x3(M);
-    const scaleEst = (sigma[0] + sigma[1] + sigma[2]) / 3;
-    if (scaleEst < 1e-8) return null;
-
-    const R = closestSO3(M.map((v) => v / scaleEst) as Mat3);
-    // p_cam = s*R*(X - c) + t/scaleEst  =>  t_w = t/scaleEst - s*R*c,  C = -R^T * t_w
-    const tNorm: Vec3 = [(tr[0] * sign) / scaleEst, (tr[1] * sign) / scaleEst, (tr[2] * sign) / scaleEst];
-    const tw: Vec3 = [
-      (tNorm[0] / s) - (R[0] * cx + R[1] * cy + R[2] * cz),
-      (tNorm[1] / s) - (R[3] * cx + R[4] * cy + R[5] * cz),
-      (tNorm[2] / s) - (R[6] * cx + R[7] * cy + R[8] * cz),
-    ];
-    const C = vecScale(mat3Vec(mat3T(R), tw), -1);
-    if (!Number.isFinite(C[0]) || !Number.isFinite(C[1]) || !Number.isFinite(C[2])) return null;
-    return { R, C, fovDeg, aspect, registered: true };
-  };
-
-  if (corrs.length < 6) return null;
-
-  let bestExt: CamExtrinsics | null = null;
-  let bestInliers = 0;
-  const iters = Math.min(180, Math.max(40, corrs.length * 3));
+  let best: CamExtrinsics | null = null;
+  let bestCount = 3;
+  let iters = maxIters;
   for (let it = 0; it < iters; it++) {
-    const idxs = sampleK(corrs.length, 6, rng);
-    if (idxs.length < 6) break;
-    const ext = fitDLT(idxs.map((k) => corrs[k]));
-    if (!ext) continue;
-    let count = 0;
-    for (const c of corrs) {
-      const err = reprojectionErrorPx(ext, c.X, c.u, c.v);
-      if (err !== null && err < 12.0) count++;
-    }
-    if (count > bestInliers) {
-      bestInliers = count;
-      bestExt = ext;
-      if (count >= corrs.length * 0.9 && it > 20) break;
+    const s = sampleK(corrs.length, 3, rng);
+    if (s.length < 3) break;
+    const poses = solveP3P([corrs[s[0]].X, corrs[s[1]].X, corrs[s[2]].X], [rays[s[0]], rays[s[1]], rays[s[2]]]);
+    for (const { R, C } of poses) {
+      const ext: CamExtrinsics = { R, C, fovDeg, aspect, registered: true };
+      const count = inliersOf(ext, threshPx).length;
+      if (count > bestCount) {
+        best = ext;
+        bestCount = count;
+        iters = Math.max(30, ransacIterations(count / corrs.length, 3, maxIters));
+      }
     }
   }
+  if (!best) return null;
 
-  if (!bestExt || bestInliers < 4) return null;
-
-  // Refine with LM on all inliers
-  const inlierCorrs = corrs.filter((c) => {
-    const e = reprojectionErrorPx(bestExt!, c.X, c.u, c.v);
-    return e !== null && e < 18.0;
-  });
-  return refineCameraPoseLM(bestExt, inlierCorrs.length >= 4 ? inlierCorrs : corrs, 20, focal);
+  // Alternate refinement and inlier selection until the consensus set is stable
+  let inliers = inliersOf(best, threshPx);
+  for (let round = 0; round < 4; round++) {
+    const refined = refineCameraPoseLM(best, inliers, 20);
+    const next = inliersOf(refined, threshPx);
+    if (next.length < inliers.length) break;
+    best = refined;
+    if (next.length === inliers.length) break;
+    inliers = next;
+  }
+  return { ext: best, inliers };
 }
 
 /** 6-DOF Levenberg-Marquardt camera pose refinement holding 3D points fixed. */
@@ -1856,6 +2104,17 @@ function normalizeReconstruction(
   }
 }
 
+/** Keeps the tracks seen by the most photos, then an even sample of the others. */
+function selectTracksForAdjustment(tracks: MultiViewTrack[], max: number): MultiViewTrack[] {
+  if (tracks.length <= max) return tracks;
+  const long = tracks.filter((t) => t.isManual || t.observations.length >= 3);
+  const short = tracks.filter((t) => !t.isManual && t.observations.length < 3);
+  const sample = (list: MultiViewTrack[], count: number) =>
+    list.length <= count ? list : list.filter((_, k) => Math.floor((k * count) / list.length) !== Math.floor(((k - 1) * count) / list.length));
+  const kept = sample(long, Math.floor(max * 0.7));
+  return kept.concat(sample(short, max - kept.length));
+}
+
 // ============================================================================
 // Main End-to-End Real SfM Reconstruction Entry Point
 // ============================================================================
@@ -1879,13 +2138,11 @@ export function reconstructSfMScene(
   const cams: CamExtrinsics[] = photos.map((p) => poseToExtrinsics(p.pose, false));
 
   // Detect pure-rotation panorama physics honestly:
-  // If user selected 'panorama', OR if all verified pairs are homography-dominant with tiny parallax
-  const essentialPairs = verifiedPairs.filter((p) => p.model === 'essential' && p.medianParallaxDeg >= 1.8);
+  // user selected 'panorama', OR no verified pair shows any camera displacement
   const autoPano =
     options?.allowPanoramaAutoDetect !== false &&
     verifiedPairs.length > 0 &&
-    essentialPairs.length === 0 &&
-    verifiedPairs.every((p) => p.model === 'homography' || p.medianParallaxDeg < 1.8);
+    verifiedPairs.every((p) => p.model === 'rotation');
   const isPanorama = mode === 'panorama' || autoPano;
 
   // No verified geometric pairs at all -> honest zero reconstruction!
@@ -1950,53 +2207,23 @@ export function reconstructSfMScene(
   // PATH B: Full 3D Incremental SfM + Global Schur-Complement BA
   // ------------------------------------------------------------------
   else if (verifiedPairs.length > 0) {
-    // Select best seed pair: strong inlier count + strong triangulation parallax
-    const scoredSeeds = verifiedPairs
-      .filter((p) => p.model === 'essential')
-      .map((p) => ({
-        pair: p,
-        score: p.inliers.length * Math.min(2.5, Math.max(0.2, p.medianParallaxDeg / 6.0)),
-      }))
-      .sort((a, b) => b.score - a.score);
+    // Bundle adjustment only needs a well-spread subset of long tracks; the others are added at the end
+    const baTracks = selectTracksForAdjustment(tracks, 1800);
 
-    const seedPair = scoredSeeds.length > 0 ? scoredSeeds[0].pair : [...verifiedPairs].sort((a, b) => b.inliers.length - a.inliers.length)[0];
-
-    // If preserveInitialPoses is true (e.g., neural priors), start from them and triangulate directly
-    if (options?.preserveInitialPoses && seedPair.model !== 'essential') {
-      cams.forEach((c) => {
-        c.registered = true;
-      });
-    } else {
-      // Seed camera i at origin, camera j from Essential (Rji, tji)
-      cams[seedPair.i].R = mat3Identity();
-      cams[seedPair.i].C = [0, 0, 0];
-      cams[seedPair.i].registered = true;
-
-      cams[seedPair.j].R = seedPair.Rji;
-      const tNorm = vecNorm(seedPair.tji);
-      const tUse: Vec3 = tNorm > 1e-4 ? vecScale(seedPair.tji, 1 / tNorm) : [1, 0, 0];
-      cams[seedPair.j].C = vecScale(mat3Vec(mat3T(seedPair.Rji), tUse), -1);
-      cams[seedPair.j].registered = true;
-    }
-
-    const fixedSeedIdx = seedPair.i;
-    const secondScaleIdx = seedPair.j;
-
-    // Helper: triangulate all currently triangulatable tracks
-    const triangulateTracks = (errThresh: number, minAngleDeg = 0.7) => {
-      let added = 0;
-      for (const t of tracks) {
+    // Triangulates every track that is visible from enough registered cameras
+    const triangulateTracks = (subset: MultiViewTrack[], errThresh: number, minAngleDeg: number) => {
+      for (const t of subset) {
         if (t.pos && !t.isManual) continue;
         const regObs = t.observations.filter((o) => cams[o.photoIdx].registered);
         if (regObs.length < 2) continue;
 
-        const dltObs = regObs.map((o) => {
-          const cam = cams[o.photoIdx];
-          const [x, y] = uvToCamXY(o.u, o.v, cam.fovDeg, cam.aspect);
-          return { R: cam.R, C: cam.C, x, y, weight: o.weight };
-        });
-
-        let X = triangulateDLT(dltObs);
+        let X = triangulateDLT(
+          regObs.map((o) => {
+            const cam = cams[o.photoIdx];
+            const [x, y] = uvToCamXY(o.u, o.v, cam.fovDeg, cam.aspect);
+            return { R: cam.R, C: cam.C, x, y, weight: o.weight };
+          })
+        );
         if (!X) continue;
         X = refinePoint3D(
           X,
@@ -2005,28 +2232,19 @@ export function reconstructSfMScene(
         );
 
         // Positive cheirality & reprojection error filter
-        let validAll = true;
         let maxErr = 0;
         for (const o of regObs) {
           const proj = projectWorldPoint(cams[o.photoIdx], X);
-          if (!proj || proj.z < 0.05 || proj.z > 250) {
-            validAll = false;
-            break;
-          }
           const e = reprojectionErrorPx(cams[o.photoIdx], X, o.u, o.v);
-          if (e === null || e > errThresh) {
-            validAll = false;
-            break;
-          }
-          if (e > maxErr) maxErr = e;
+          maxErr = Math.max(maxErr, !proj || proj.z < 0.05 || proj.z > 250 || e === null ? Infinity : e);
         }
-        if (!validAll) continue;
+        if (maxErr > errThresh) continue;
 
-        // Require non-zero max triangulation angle between at least one pair
+        // Require a non-zero triangulation angle between at least one pair of cameras
         let maxAngle = 0;
-        for (let a = 0; a < regObs.length; a++) {
-          for (let b = a + 1; b < regObs.length; b++) {
-            const ang = triangulationAngleDeg(cams[regObs[a].photoIdx].C, cams[regObs[b].photoIdx].C, X);
+        for (let m = 0; m < regObs.length; m++) {
+          for (let k = m + 1; k < regObs.length; k++) {
+            const ang = triangulationAngleDeg(cams[regObs[m].photoIdx].C, cams[regObs[k].photoIdx].C, X);
             if (ang > maxAngle) maxAngle = ang;
           }
         }
@@ -2034,89 +2252,147 @@ export function reconstructSfMScene(
 
         t.pos = X;
         t.reprojErrPx = maxErr;
-        added++;
       }
-      return added;
     };
 
-    triangulateTracks(16.0, 0.5);
-    runGlobalBundleAdjustment(cams, tracks, fixedSeedIdx, secondScaleIdx, 14, 4.0);
+    /** 3D points already reconstructed that a given photo observes */
+    const visiblePoints = (photoIdx: number): PointObservation3D[] => {
+      const corrs: PointObservation3D[] = [];
+      for (const t of baTracks) {
+        if (!t.pos) continue;
+        const obs = t.observations.find((o) => o.photoIdx === photoIdx);
+        if (obs) corrs.push({ X: t.pos, u: obs.u, v: obs.v, weight: obs.weight });
+      }
+      return corrs;
+    };
 
-    // Incrementally register remaining cameras with >= 6 observed 3D track points (or fallback via pairwise E/H)
-    for (let step = 0; step < n; step++) {
-      let bestCam = -1;
-      let bestCorrs: Array<{ X: Vec3; u: number; v: number; weight: number }> = [];
+    /** Rebuilds the whole scene from one starting pair and one motion hypothesis for that pair */
+    const reconstructFrom = (seed: VerifiedPair, motion: { Rji: Mat3; tji: Vec3 }): number | null => {
+      cams.forEach((c, idx) => {
+        cams[idx] = { ...poseToExtrinsics(photos[idx].pose, false), fovDeg: c.fovDeg, aspect: c.aspect };
+      });
+      tracks.forEach((t) => {
+        t.pos = null;
+        t.reprojErrPx = undefined;
+      });
 
-      for (let ci = 0; ci < n; ci++) {
-        if (cams[ci].registered) continue;
-        const corrs: Array<{ X: Vec3; u: number; v: number; weight: number }> = [];
-        for (const t of tracks) {
-          if (!t.pos) continue;
-          const obs = t.observations.find((o) => o.photoIdx === ci);
-          if (obs) corrs.push({ X: t.pos, u: obs.u, v: obs.v, weight: obs.weight });
-        }
-        if (corrs.length > bestCorrs.length) {
-          bestCorrs = corrs;
-          bestCam = ci;
-        }
+      if (options?.preserveInitialPoses && seed.model === 'rotation') {
+        // No displacement measured between any pair: start from the supplied priors
+        cams.forEach((c) => {
+          c.registered = true;
+        });
+      } else {
+        const tUse: Vec3 = vecNorm(motion.tji) > 1e-4 ? vecNormalize(motion.tji) : [1, 0, 0];
+        Object.assign(cams[seed.i], { R: mat3Identity(), C: [0, 0, 0], registered: true });
+        Object.assign(cams[seed.j], {
+          R: motion.Rji,
+          C: vecScale(mat3Vec(mat3T(motion.Rji), tUse), -1),
+          registered: true,
+        });
       }
 
-      if (bestCam >= 0 && bestCorrs.length >= 6) {
-        const solved = solvePnPRansac(bestCorrs, cams[bestCam].fovDeg, cams[bestCam].aspect, bestCam * 313 + step);
-        if (solved) {
-          cams[bestCam] = solved;
-          triangulateTracks(14.0, 0.6);
-          if (step % 2 === 0 || step === n - 1) {
-            runGlobalBundleAdjustment(cams, tracks, fixedSeedIdx, secondScaleIdx, 10, 4.0);
+      triangulateTracks(baTracks, 16.0, 0.5);
+      runGlobalBundleAdjustment(cams, baTracks, seed.i, seed.j, 14, 4.0);
+
+      const rejected = new Set<number>();
+      for (let step = 0; step < 2 * n; step++) {
+        // Next photo: the one that sees the most reconstructed points
+        let nextIdx = -1;
+        let nextCorrs: PointObservation3D[] = [];
+        for (let ci = 0; ci < n; ci++) {
+          if (cams[ci].registered || rejected.has(ci)) continue;
+          const corrs = visiblePoints(ci);
+          if (corrs.length > nextCorrs.length) {
+            nextCorrs = corrs;
+            nextIdx = ci;
           }
+        }
+        if (nextIdx < 0 || nextCorrs.length < 6) break;
+
+        const cam = cams[nextIdx];
+        const solved = solvePnPRansac(nextCorrs, cam.fovDeg, cam.aspect, { seed: nextIdx * 313 + step });
+        // A pose supported by a handful of points would be a guess: leave that photo unplaced
+        if (!solved || solved.inliers.length < Math.max(6, nextCorrs.length * 0.25)) {
+          rejected.add(nextIdx);
           continue;
         }
+        cams[nextIdx] = solved.ext;
+        triangulateTracks(baTracks, 14.0, 0.6);
+        runGlobalBundleAdjustment(cams, baTracks, seed.i, seed.j, 10, 4.0);
+        rejected.clear();
       }
 
-      // Fallback registration from strongest verified edge connecting an unregistered camera
-      let addedByEdge = false;
-      const sortedEdges = [...verifiedPairs].sort((a, b) => b.inliers.length - a.inliers.length);
-      for (const e of sortedEdges) {
-        const rI = cams[e.i].registered;
-        const rJ = cams[e.j].registered;
-        if (rI === rJ) continue;
-        const child = rI ? e.j : e.i;
-        const parent = rI ? e.i : e.j;
-        const Rcp = rI ? e.Rji : mat3T(e.Rji);
-        const tcp = rI ? e.tji : vecScale(mat3Vec(mat3T(e.Rji), e.tji), -1);
-        cams[child].R = closestSO3(mat3Mul(Rcp, cams[parent].R));
-        const Crel = vecScale(mat3Vec(mat3T(cams[child].R), tcp), -1);
-        cams[child].C = vecAdd(cams[parent].C, vecNorm(tcp) > 1e-4 ? Crel : [0, 0, 0]);
-        cams[child].registered = true;
-
-        // Immediately refine pose against any 3D points visible from child
-        const corrs: Array<{ X: Vec3; u: number; v: number; weight: number }> = [];
-        for (const t of tracks) {
-          if (!t.pos) continue;
-          const obs = t.observations.find((o) => o.photoIdx === child);
-          if (obs) corrs.push({ X: t.pos, u: obs.u, v: obs.v, weight: obs.weight });
-        }
-        if (corrs.length >= 4) {
-          cams[child] = refineCameraPoseLM(cams[child], corrs, 18);
-        }
-        triangulateTracks(14.0, 0.5);
-        addedByEdge = true;
-        break;
+      // A photo taken from the same spot as a placed one adds no parallax, but its rotation is known
+      for (const e of [...verifiedPairs].sort((p, q) => q.inliers.length - p.inliers.length)) {
+        if (e.model !== 'rotation' || cams[e.i].registered === cams[e.j].registered) continue;
+        const [child, parent, R] = cams[e.i].registered ? [e.j, e.i, e.Rji] : [e.i, e.j, mat3T(e.Rji)];
+        Object.assign(cams[child], {
+          R: closestSO3(mat3Mul(R, cams[parent].R)),
+          C: [...cams[parent].C],
+          registered: true,
+        });
       }
-      if (!addedByEdge) break;
+
+      triangulateTracks(baTracks, maxReprojPx * 1.4, 0.6);
+      runGlobalBundleAdjustment(cams, baTracks, seed.i, seed.j, baIters, 3.0);
+
+      // Drop outliers, then adjust once more without them
+      for (const t of baTracks) {
+        if (t.pos && (t.reprojErrPx ?? 0) > maxReprojPx * 0.6 && !t.isManual) t.pos = null;
+      }
+      return runGlobalBundleAdjustment(cams, baTracks, seed.i, seed.j, 10, 3.0).reprojectionErrorPx;
+    };
+
+    const seeds = [...verifiedPairs]
+      .map((pair) => ({
+        pair,
+        score: pair.inliers.length * Math.min(2.5, Math.max(0.1, pair.medianParallaxDeg / 6.0)),
+      }))
+      .sort((p, q) => q.score - p.score)
+      .slice(0, 3)
+      .map((s) => s.pair);
+
+    interface Attempt {
+      cams: CamExtrinsics[];
+      points: Array<{ pos: Vec3 | null; err?: number }>;
+      error: number | null;
+      registered: number;
+      pointCount: number;
+    }
+    let best: Attempt | null = null;
+    for (const seed of seeds) {
+      const motions = seed.alternative ? [seed, seed.alternative] : [seed];
+      for (const motion of motions) {
+        const error = reconstructFrom(seed, motion);
+        const attempt: Attempt = {
+          cams: cams.map((c) => ({ ...c })),
+          points: tracks.map((t) => ({ pos: t.pos, err: t.reprojErrPx })),
+          error,
+          registered: cams.filter((c) => c.registered).length,
+          pointCount: baTracks.filter((t) => t.pos).length,
+        };
+        // More photos first, then more points per pixel of error
+        const quality = (a: Attempt) => a.pointCount / (1 + (a.error ?? 1e6));
+        const better: boolean =
+          !best ||
+          attempt.registered > best.registered ||
+          (attempt.registered === best.registered && quality(attempt) > quality(best));
+        if (better) best = attempt;
+      }
+      if (best && best.registered === n) break;
     }
 
-    // Final global triangulation & bundle adjustment pass
-    triangulateTracks(maxReprojPx * 1.4, 0.6);
-    const ba = runGlobalBundleAdjustment(cams, tracks, fixedSeedIdx, secondScaleIdx, baIters, 3.0);
-    reprojErr = ba.reprojectionErrorPx;
-
-    // Filter out severe outlier 3D points after final BA
-    for (const t of tracks) {
-      if (!t.pos) continue;
-      if ((t.reprojErrPx ?? 0) > maxReprojPx && !t.isManual) {
-        t.pos = null;
-      }
+    if (best) {
+      const chosen: Attempt = best;
+      chosen.cams.forEach((c, idx) => {
+        cams[idx] = c;
+      });
+      tracks.forEach((t, idx) => {
+        t.pos = chosen.points[idx].pos;
+        t.reprojErrPx = chosen.points[idx].err;
+      });
+      reprojErr = chosen.error;
+      triangulateTracks(tracks, maxReprojPx * 0.6, 0.6);
     }
 
     normalizeReconstruction(cams, tracks, false);

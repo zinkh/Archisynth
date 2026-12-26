@@ -30,6 +30,7 @@ interface StoredPhoto {
   overlaps?: OverlapLink[];
   description?: string;
   registered?: boolean;
+  focal35mm?: number;
   scenePlane?: ScenePlane;
   triangulatedPts?: Array<{ u: number; v: number; pos: [number, number, number] }>;
   blob: Blob;
@@ -47,6 +48,7 @@ interface StoredProject {
   savedAt: number;
   photos: StoredPhoto[];
   tiePoints?: ManualTiePoint[];
+  lidar?: SynthDataset['lidar'];
   points: Float32Array;
   pointColors: Float32Array;
   bounds: {
@@ -94,6 +96,7 @@ export async function saveProjectToDB(dataset: SynthDataset): Promise<void> {
         overlaps: photo.overlaps,
         description: photo.description,
         registered: photo.registered,
+        focal35mm: photo.focal35mm,
         scenePlane: photo.scenePlane,
         triangulatedPts: photo.triangulatedPts,
         blob,
@@ -113,6 +116,7 @@ export async function saveProjectToDB(dataset: SynthDataset): Promise<void> {
     savedAt: Date.now(),
     photos: storedPhotos,
     tiePoints: dataset.tiePoints,
+    lidar: dataset.lidar,
     points: new Float32Array(dataset.points),
     pointColors: new Float32Array(dataset.pointColors),
     bounds: dataset.bounds,
@@ -167,6 +171,7 @@ export async function loadProjectsFromDB(): Promise<SynthDataset[]> {
           overlaps: p.overlaps,
           description: p.description,
           registered: p.registered,
+          focal35mm: p.focal35mm,
           scenePlane: p.scenePlane,
           triangulatedPts: p.triangulatedPts,
         };
@@ -183,6 +188,7 @@ export async function loadProjectsFromDB(): Promise<SynthDataset[]> {
         description: rec.description,
         photos,
         tiePoints: rec.tiePoints || [],
+        lidar: rec.lidar,
         points: rec.points instanceof Float32Array ? rec.points : new Float32Array(rec.points),
         pointColors: rec.pointColors instanceof Float32Array ? rec.pointColors : new Float32Array(rec.pointColors),
         bounds: rec.bounds,

@@ -63,6 +63,7 @@ export interface SynthPhoto {
   overlaps?: OverlapLink[]; // Real matched overlap metadata
   description?: string;
   registered?: boolean;
+  focal35mm?: number; // 35 mm equivalent focal length read from EXIF
   scenePlane?: ScenePlane;
   triangulatedPts?: Array<{ u: number; v: number; pos: [number, number, number] }>;
 }
@@ -92,6 +93,8 @@ export interface SynthDataset {
   description: string;
   photos: SynthPhoto[];
   tiePoints?: ManualTiePoint[];
+  /** Set when the photos were registered on a LiDAR scan: `points` is then the scan, in metres */
+  lidar?: { fileName: string; controlErrorM: number };
   points: Float32Array;      // Interleaved [x, y, z, ...]
   pointColors: Float32Array; // Interleaved [r, g, b, ...]
   bounds: {
