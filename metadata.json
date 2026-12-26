@@ -1,0 +1,6 @@
+{
+  "name": "Photosynth 3D Photogrammetry Explorer",
+  "description": "Interactive recreation of Microsoft Live Labs Photosynth with 3D point cloud navigation, custom photo upload & bundle adjustment, DeepZoom inspection, and multi-perspective exploration.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
