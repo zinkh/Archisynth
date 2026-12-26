@@ -1,6 +1,9 @@
 /**
  * @license
  * SPDX-License-Identifier: Apache-2.0
+ *
+ * Feature extraction, rotation-invariant SIFT-like descriptors, geometric verification,
+ * and end-to-end Structure-from-Motion orchestration.
  */
 
 import {
@@ -13,6 +16,21 @@ import {
   SynthDataset,
   SynthPhoto,
 } from '../types/synth';
+import {
+  buildTracksFromVerifiedPairs,
+  CalibratedMatch,
+  fitDominantScenePlane,
+  MultiViewTrack,
+  poseToExtrinsics,
+  reconstructSfMScene,
+  refinePoint3D,
+  reprojectionErrorPx,
+  triangulateDLT,
+  uvToCamXY,
+  Vec3,
+  VerifiedPair,
+  verifyPairGeometry,
+} from './sfmEngine';
 
 function srgbToLinear(c: number): number {
   const clamped = Math.max(0, Math.min(1, c));
@@ -23,7 +41,8 @@ function srgbToLinear(c: number): number {
 
 export interface ExtractedFeatures {
   keypoints: Keypoint[];
-  descriptors: Float32Array[]; // 48-dim illumination-normalized gradient + multi-scale patch descriptors
+  /** 64-dim rotation-aligned SIFT-style spatial gradient histogram descriptors */
+  descriptors: Float32Array[];
   width: number;
   height: number;
   aspect: number;
@@ -61,8 +80,8 @@ interface NeuralMatchResponse {
 }
 
 /**
- * Local contrast normalization (block mean/std equalization, CLAHE-like)
- * so dark shadows and bright backlit windows yield comparable gradients.
+ * Local contrast normalization (block mean/std equalization) so shadows
+ * and backlit windows produce comparable gradient magnitudes.
  */
 function normalizeLuminanceLocally(gray: Float32Array, width: number, height: number): Float32Array {
   const out = new Float32Array(width * height);
@@ -94,7 +113,7 @@ function normalizeLuminanceLocally(gray: Float32Array, width: number, height: nu
           varSum += d * d;
         }
       }
-      const std = Math.max(18, Math.sqrt(varSum / Math.max(1, count)));
+      const std = Math.max(16, Math.sqrt(varSum / Math.max(1, count)));
       means[by * cols + bx] = mean;
       stds[by * cols + bx] = std;
     }
@@ -113,12 +132,13 @@ function normalizeLuminanceLocally(gray: Float32Array, width: number, height: nu
 }
 
 /**
- * Extracts interest points with illumination-normalized multi-scale descriptors
- * (4x4 gradient orientation histogram + coarse & fine intensity grids = 48 floats).
+ * Extracts Harris/Shi-Tomasi corners with dominant gradient orientation and
+ * rotation-aligned 64-dim SIFT-like descriptors (4x4 spatial grid x 4 signed orientation bins,
+ * Lowe 0.2 clipping + L2 normalization).
  */
 export async function extractImageFeatures(
   imageSource: string | HTMLImageElement,
-  maxKeypoints: number = 220
+  maxKeypoints: number = 320
 ): Promise<ExtractedFeatures> {
   return new Promise((resolve) => {
     const img = typeof imageSource === 'string' ? new Image() : imageSource;
@@ -132,7 +152,7 @@ export async function extractImageFeatures(
         const natW = img.naturalWidth || img.width || 640;
         const natH = img.naturalHeight || img.height || 480;
         const aspect = natW / natH;
-        const maxDim = 480;
+        const maxDim = 640;
         const scale = Math.min(1, maxDim / Math.max(natW, natH));
         const width = Math.max(64, Math.round(natW * scale));
         const height = Math.max(64, Math.round(natH * scale));
@@ -142,13 +162,7 @@ export async function extractImageFeatures(
         canvas.height = height;
         const ctx = canvas.getContext('2d', { willReadFrequently: true });
         if (!ctx) {
-          resolve({
-            keypoints: generateFallbackKeypoints(maxKeypoints),
-            descriptors: [],
-            width,
-            height,
-            aspect,
-          });
+          resolve({ keypoints: [], descriptors: [], width, height, aspect });
           return;
         }
 
@@ -164,17 +178,22 @@ export async function extractImageFeatures(
 
         const normGray = normalizeLuminanceLocally(gray, width, height);
 
-        // Precompute gradients on normalized luminance for shadow/exposure invariance
+        // Compute horizontal/vertical gradients on locally normalized luminance
         const gx = new Float32Array(width * height);
         const gy = new Float32Array(width * height);
+        const gMag = new Float32Array(width * height);
         for (let y = 1; y < height - 1; y++) {
           for (let x = 1; x < width - 1; x++) {
             const idx = y * width + x;
-            gx[idx] = (normGray[idx + 1] - normGray[idx - 1]) * 0.5;
-            gy[idx] = (normGray[idx + width] - normGray[idx - width]) * 0.5;
+            const dx = (normGray[idx + 1] - normGray[idx - 1]) * 0.5;
+            const dy = (normGray[idx + width] - normGray[idx - width]) * 0.5;
+            gx[idx] = dx;
+            gy[idx] = dy;
+            gMag[idx] = Math.hypot(dx, dy);
           }
         }
 
+        // Shi-Tomasi / Harris structure tensor response over 3x3 window
         interface ScoredPoint {
           px: number;
           py: number;
@@ -186,34 +205,38 @@ export async function extractImageFeatures(
           b: number;
         }
         const candidates: ScoredPoint[] = [];
-        const step = 5;
-        const margin = 12;
+        const step = 4;
+        const margin = 18;
 
         for (let y = margin; y < height - margin; y += step) {
           for (let x = margin; x < width - margin; x += step) {
-            const idx = y * width + x;
-            const dx = gx[idx];
-            const dy = gy[idx];
-            const dxx = dx * dx;
-            const dyy = dy * dy;
-            const dxy = dx * dy;
-            const det = dxx * dyy - dxy * dxy;
-            const trace = dxx + dyy;
-            const harris = det - 0.04 * trace * trace;
-            const gradMag = Math.sqrt(dxx + dyy);
-            const score = harris * 4 + gradMag;
+            let sxx = 0, syy = 0, sxy = 0;
+            for (let wy = -1; wy <= 1; wy++) {
+              for (let wx = -1; wx <= 1; wx++) {
+                const idx = (y + wy) * width + (x + wx);
+                const dx = gx[idx];
+                const dy = gy[idx];
+                sxx += dx * dx;
+                syy += dy * dy;
+                sxy += dx * dy;
+              }
+            }
+            // Minimum eigenvalue of 2x2 structure tensor (Shi-Tomasi "Good Features to Track")
+            const trace = sxx + syy;
+            const disc = Math.sqrt(Math.max(0, (sxx - syy) * (sxx - syy) + 4 * sxy * sxy));
+            const minEig = 0.5 * (trace - disc);
 
-            if (score > 0.25) {
-              const pixelIdx = idx * 4;
+            if (minEig > 0.22) {
+              const pIdx = (y * width + x) * 4;
               candidates.push({
                 px: x,
                 py: y,
                 x: x / width,
                 y: y / height,
-                score,
-                r: data[pixelIdx] / 255,
-                g: data[pixelIdx + 1] / 255,
-                b: data[pixelIdx + 2] / 255,
+                score: minEig,
+                r: data[pIdx] / 255,
+                g: data[pIdx + 1] / 255,
+                b: data[pIdx + 2] / 255,
               });
             }
           }
@@ -221,74 +244,129 @@ export async function extractImageFeatures(
 
         candidates.sort((a, b) => b.score - a.score);
 
-        // Build 48-dim illumination-invariant multi-scale descriptor
-        const extractDescriptor = (cx: number, cy: number): Float32Array => {
-          const desc = new Float32Array(48);
-
-          // Part 1 (0..15): 4x4 fine normalized patch (step 3px)
-          let k = 0;
-          for (let dy = -1.5; dy <= 1.5; dy += 1) {
-            for (let dx = -1.5; dx <= 1.5; dx += 1) {
-              const sx = Math.max(0, Math.min(width - 1, Math.round(cx + dx * 3)));
-              const sy = Math.max(0, Math.min(height - 1, Math.round(cy + dy * 3)));
-              desc[k++] = normGray[sy * width + sx];
+        // Dominant orientation estimation (36-bin Gaussian-weighted histogram)
+        const computeDominantAngle = (cx: number, cy: number): number => {
+          const hist = new Float32Array(36);
+          const radius = 8;
+          const sigma2 = 2 * 4.5 * 4.5;
+          for (let dy = -radius; dy <= radius; dy++) {
+            const sy = cy + dy;
+            if (sy < 1 || sy >= height - 1) continue;
+            for (let dx = -radius; dx <= radius; dx++) {
+              const sx = cx + dx;
+              if (sx < 1 || sx >= width - 1) continue;
+              const r2 = dx * dx + dy * dy;
+              if (r2 > radius * radius) continue;
+              const idx = sy * width + sx;
+              const m = gMag[idx];
+              if (m < 0.05) continue;
+              const w = Math.exp(-r2 / sigma2);
+              let ang = Math.atan2(gy[idx], gx[idx]);
+              if (ang < 0) ang += Math.PI * 2;
+              const bin = Math.floor((ang / (Math.PI * 2)) * 36) % 36;
+              hist[bin] += m * w;
             }
           }
-
-          // Part 2 (16..31): 4x4 coarse normalized patch (step 7px) for scale resilience
-          for (let dy = -1.5; dy <= 1.5; dy += 1) {
-            for (let dx = -1.5; dx <= 1.5; dx += 1) {
-              const sx = Math.max(0, Math.min(width - 1, Math.round(cx + dx * 7)));
-              const sy = Math.max(0, Math.min(height - 1, Math.round(cy + dy * 7)));
-              desc[k++] = normGray[sy * width + sx];
+          // Smooth histogram slightly & pick peak
+          let bestBin = 0;
+          let bestVal = -1;
+          for (let b = 0; b < 36; b++) {
+            const val = 0.25 * hist[(b + 35) % 36] + 0.5 * hist[b] + 0.25 * hist[(b + 1) % 36];
+            if (val > bestVal) {
+              bestVal = val;
+              bestBin = b;
             }
           }
+          return ((bestBin + 0.5) / 36) * Math.PI * 2;
+        };
 
-          // Part 3 (32..47): 2x2 spatial cells x 4 unsigned orientation bins (mini-HOG)
-          const cellRadius = 10;
-          for (let cyCell = 0; cyCell < 2; cyCell++) {
-            for (let cxCell = 0; cxCell < 2; cxCell++) {
-              const baseOffset = 32 + (cyCell * 2 + cxCell) * 4;
-              const startX = cx + (cxCell === 0 ? -cellRadius : 0);
-              const startY = cy + (cyCell === 0 ? -cellRadius : 0);
-              for (let yy = 0; yy < cellRadius; yy += 2) {
-                const sy = Math.max(1, Math.min(height - 2, startY + yy));
-                for (let xx = 0; xx < cellRadius; xx += 2) {
-                  const sx = Math.max(1, Math.min(width - 2, startX + xx));
-                  const idx = sy * width + sx;
-                  const vx = gx[idx];
-                  const vy = gy[idx];
-                  const mag = Math.sqrt(vx * vx + vy * vy);
-                  if (mag < 0.02) continue;
-                  // 4 orientation bins covering [0, PI)
-                  let angle = Math.atan2(vy, vx);
-                  if (angle < 0) angle += Math.PI;
-                  const bin = Math.min(3, Math.floor((angle / Math.PI) * 4));
-                  desc[baseOffset + bin] += mag;
+        // Extract rotation-aligned 64-dim SIFT-like descriptor (4x4 spatial cells x 4 signed bins = 64 floats)
+        const extractSiftDescriptor = (cx: number, cy: number, theta: number): Float32Array => {
+          const desc = new Float32Array(64);
+          const cosT = Math.cos(theta);
+          const sinT = Math.sin(theta);
+          const cellSize = 4.0;
+          const halfSpan = 2 * cellSize; // 8px radius -> 16x16 rotated patch
+          const sigma2 = 2 * halfSpan * halfSpan * 0.5;
+
+          for (let oy = -halfSpan + 0.5; oy <= halfSpan - 0.5; oy += 1.0) {
+            for (let ox = -halfSpan + 0.5; ox <= halfSpan - 0.5; ox += 1.0) {
+              const sx = Math.round(cx + ox * cosT - oy * sinT);
+              const sy = Math.round(cy + ox * sinT + oy * cosT);
+              if (sx < 1 || sx >= width - 1 || sy < 1 || sy >= height - 1) continue;
+
+              const idx = sy * width + sx;
+              const m = gMag[idx];
+              if (m < 0.02) continue;
+
+              const w = m * Math.exp(-(ox * ox + oy * oy) / sigma2);
+              let relAng = Math.atan2(gy[idx], gx[idx]) - theta;
+              while (relAng < 0) relAng += Math.PI * 2;
+              while (relAng >= Math.PI * 2) relAng -= Math.PI * 2;
+
+              // Continuous cell coordinates in [0, 3]
+              const fx = (ox + halfSpan) / cellSize - 0.5;
+              const fy = (oy + halfSpan) / cellSize - 0.5;
+              const fb = (relAng / (Math.PI * 2)) * 4.0;
+
+              const ix = Math.floor(fx);
+              const iy = Math.floor(fy);
+              const ib = Math.floor(fb) % 4;
+              const tx = fx - ix;
+              const ty = fy - iy;
+              const tb = fb - Math.floor(fb);
+
+              // Trilinear vote into 4x4x4 descriptor bins
+              for (let dy = 0; dy <= 1; dy++) {
+                const cyCell = iy + dy;
+                if (cyCell < 0 || cyCell >= 4) continue;
+                const wy = dy === 0 ? 1 - ty : ty;
+                for (let dx = 0; dx <= 1; dx++) {
+                  const cxCell = ix + dx;
+                  if (cxCell < 0 || cxCell >= 4) continue;
+                  const wx = dx === 0 ? 1 - tx : tx;
+                  const base = (cyCell * 4 + cxCell) * 4;
+                  const b0 = ib;
+                  const b1 = (ib + 1) % 4;
+                  desc[base + b0] += w * wy * wx * (1 - tb);
+                  desc[base + b1] += w * wy * wx * tb;
                 }
               }
             }
           }
 
-          // Normalize each block to unit length for robust cosine/L2 similarity
-          const normalizeRange = (start: number, end: number, weight: number) => {
-            let norm = 0;
-            for (let i = start; i < end; i++) norm += desc[i] * desc[i];
-            norm = Math.sqrt(norm) || 1;
-            for (let i = start; i < end; i++) desc[i] = (desc[i] / norm) * weight;
-          };
-          normalizeRange(0, 16, 1.0);
-          normalizeRange(16, 32, 0.9);
-          normalizeRange(32, 48, 1.25);
-
+          // Lowe L2-normalize -> clip at 0.2 -> re-normalize (standard SIFT illumination invariance)
+          let norm = 0;
+          for (let i = 0; i < 64; i++) norm += desc[i] * desc[i];
+          norm = Math.sqrt(norm) || 1;
+          let norm2 = 0;
+          for (let i = 0; i < 64; i++) {
+            const v = Math.min(0.2, desc[i] / norm);
+            desc[i] = v;
+            norm2 += v * v;
+          }
+          norm2 = Math.sqrt(norm2) || 1;
+          for (let i = 0; i < 64; i++) desc[i] /= norm2;
           return desc;
         };
 
+        // Non-maximum suppression ensuring good spatial distribution across image
         const keypoints: Keypoint[] = [];
         const descriptors: Float32Array[] = [];
-        const minDistSq = 0.024 * 0.024;
+        const minDistSq = 0.02 * 0.02;
+
+        // Bucket candidates into a 4x4 grid so corners span the entire frame (crucial for Homography/Essential conditioning!)
+        const gridCols = 4;
+        const gridRows = 4;
+        const perCellCap = Math.ceil(maxKeypoints / (gridCols * gridRows)) + 4;
+        const cellCount = new Int32Array(gridCols * gridRows);
 
         for (const pt of candidates) {
+          const cellX = Math.min(gridCols - 1, Math.floor(pt.x * gridCols));
+          const cellY = Math.min(gridRows - 1, Math.floor(pt.y * gridRows));
+          const cellIdx = cellY * gridCols + cellX;
+          if (cellCount[cellIdx] >= perCellCap && keypoints.length < maxKeypoints * 0.85) continue;
+
           let tooClose = false;
           for (let i = 0; i < keypoints.length; i++) {
             const existing = keypoints[i];
@@ -300,34 +378,21 @@ export async function extractImageFeatures(
             }
           }
           if (!tooClose) {
+            const angle = computeDominantAngle(pt.px, pt.py);
             keypoints.push({
               x: pt.x,
               y: pt.y,
               color: [pt.r, pt.g, pt.b],
             });
-            descriptors.push(extractDescriptor(pt.px, pt.py));
+            descriptors.push(extractSiftDescriptor(pt.px, pt.py, angle));
+            cellCount[cellIdx]++;
             if (keypoints.length >= maxKeypoints) break;
           }
         }
 
-        if (keypoints.length < 28) {
-          const needed = Math.min(90, maxKeypoints) - keypoints.length;
-          const fallback = generateFallbackKeypoints(needed);
-          fallback.forEach((kp) => {
-            keypoints.push(kp);
-            descriptors.push(new Float32Array(48));
-          });
-        }
-
         resolve({ keypoints, descriptors, width, height, aspect });
       } catch {
-        resolve({
-          keypoints: generateFallbackKeypoints(maxKeypoints),
-          descriptors: [],
-          width: 640,
-          height: 480,
-          aspect: 1.33,
-        });
+        resolve({ keypoints: [], descriptors: [], width: 640, height: 480, aspect: 1.33 });
       }
     };
 
@@ -335,38 +400,18 @@ export async function extractImageFeatures(
       process();
     } else {
       img.onload = process;
-      img.onerror = () => {
-        resolve({
-          keypoints: generateFallbackKeypoints(maxKeypoints),
-          descriptors: [],
-          width: 640,
-          height: 480,
-          aspect: 1.33,
-        });
-      };
+      img.onerror = () => resolve({ keypoints: [], descriptors: [], width: 640, height: 480, aspect: 1.33 });
     }
   });
 }
 
-function generateFallbackKeypoints(count: number): Keypoint[] {
-  const points: Keypoint[] = [];
-  for (let i = 0; i < count; i++) {
-    points.push({
-      x: 0.1 + Math.random() * 0.8,
-      y: 0.1 + Math.random() * 0.8,
-      color: [0.35 + Math.random() * 0.4, 0.4 + Math.random() * 0.35, 0.45 + Math.random() * 0.35],
-    });
-  }
-  return points;
-}
-
 /**
- * Downscales an image URL into a compact JPEG base64 payload suitable for server-side neural vision matching.
+ * Downscales an image URL into a JPEG base64 payload for optional server-side neural vision matching.
  */
 async function encodePhotoForNeuralApi(
   url: string,
-  maxDim: number = 448,
-  quality: number = 0.72
+  maxDim: number = 640,
+  quality: number = 0.78
 ): Promise<{ base64: string; mimeType: string; aspect: number }> {
   return new Promise((resolve, reject) => {
     const img = new Image();
@@ -407,14 +452,8 @@ async function runNeuralMatching(
 ): Promise<NeuralMatchResponse> {
   const encoded = await Promise.all(
     photos.map(async (p, idx) => {
-      const { base64, mimeType, aspect } = await encodePhotoForNeuralApi(p.url, 448, 0.72);
-      return {
-        index: idx,
-        title: p.title,
-        mimeType,
-        base64,
-        aspect,
-      };
+      const { base64, mimeType, aspect } = await encodePhotoForNeuralApi(p.url, 640, 0.78);
+      return { index: idx, title: p.title, mimeType, base64, aspect };
     })
   );
 
@@ -423,20 +462,19 @@ async function runNeuralMatching(
     response = await fetch('/api/neural-match', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        captureMode,
-        photos: encoded,
-      }),
+      body: JSON.stringify({ captureMode, photos: encoded }),
     });
   } catch {
-    throw new Error('Could not reach the neural matching server. Please check your connection and try again, or use Local Photogrammetry.');
+    throw new Error(
+      'Could not reach the neural matching server. Please check your connection and try again, or use Local Photogrammetry.'
+    );
   }
 
   let payload: Record<string, unknown> = {};
   try {
     payload = (await response.json()) as Record<string, unknown>;
   } catch {
-    // keep empty
+    // ignore empty body
   }
 
   if (!response.ok) {
@@ -454,38 +492,25 @@ async function runNeuralMatching(
   };
 }
 
-interface PairwiseMatch {
-  i: number;
-  j: number;
-  inliers: number;
-  confidence: number;
-  shiftX: number; // average (x_j - x_i)
-  shiftY: number; // average (y_j - y_i)
-  anchorIX: number;
-  anchorIY: number;
-  anchorJX: number;
-  anchorJY: number;
-  sharedLandmarks?: string[];
-  correspondences: PointCorrespondence[];
-}
-
 /**
- * Mutual bidirectional ratio matching + 2D translation/shift consensus
- * using our 48-dim illumination-normalized gradient + multi-scale patch descriptors.
+ * Matches descriptors between two photos using Lowe's ratio test + mutual consistency,
+ * returning calibrated normalized ray coordinates ready for Homography / Essential RANSAC.
  */
-function matchPhotoPair(
+function matchDescriptorsMutual(
   kpA: Keypoint[],
   descA: Float32Array[],
+  aspectA: number,
+  fovA: number,
   kpB: Keypoint[],
   descB: Float32Array[],
-  i: number,
-  j: number
-): PairwiseMatch {
-  const limitA = Math.min(kpA.length, descA.length, 160);
-  const limitB = Math.min(kpB.length, descB.length, 160);
-  const dim = 48;
+  aspectB: number,
+  fovB: number
+): CalibratedMatch[] {
+  const dim = 64;
+  const limitA = Math.min(kpA.length, descA.length);
+  const limitB = Math.min(kpB.length, descB.length);
+  if (limitA < 6 || limitB < 6) return [];
 
-  // Helper to find best & second-best index in B for descriptor da
   const bestIn = (da: Float32Array, targets: Float32Array[], limit: number) => {
     let bestDist = Infinity;
     let secondDist = Infinity;
@@ -509,16 +534,17 @@ function matchPhotoPair(
     return { bestIdx, bestDist, secondDist };
   };
 
-  // Precompute reverse best match for mutual consistency check (kills false repeating window/brick matches!)
+  // Mutual consistency check
   const reverseBest = new Int32Array(limitB).fill(-1);
   for (let b = 0; b < limitB; b++) {
     const db = descB[b];
     if (!db || db.length !== dim) continue;
     const res = bestIn(db, descA, limitA);
-    if (res.bestDist < 1.35) reverseBest[b] = res.bestIdx;
+    if (res.bestDist < 0.72) reverseBest[b] = res.bestIdx;
   }
 
-  const rawMatches: Array<{ a: Keypoint; b: Keypoint; dx: number; dy: number }> = [];
+  const ratioSq = 0.78 * 0.78;
+  const matches: CalibratedMatch[] = [];
   for (let a = 0; a < limitA; a++) {
     const da = descA[a];
     if (!da || da.length !== dim) continue;
@@ -526,89 +552,36 @@ function matchPhotoPair(
 
     if (
       bestIdx >= 0 &&
-      bestDist < 1.25 &&
-      bestDist < secondDist * 0.84 &&
+      bestDist < 0.68 &&
+      bestDist < secondDist * ratioSq &&
       reverseBest[bestIdx] === a
     ) {
       const pA = kpA[a];
       const pB = kpB[bestIdx];
-      rawMatches.push({
-        a: pA,
-        b: pB,
-        dx: pB.x - pA.x,
-        dy: pB.y - pA.y,
+      const [xA, yA] = uvToCamXY(pA.x, pA.y, fovA, aspectA);
+      const [xB, yB] = uvToCamXY(pB.x, pB.y, fovB, aspectB);
+      matches.push({
+        idxA: a,
+        idxB: bestIdx,
+        uA: pA.x,
+        vA: pA.y,
+        uB: pB.x,
+        vB: pB.y,
+        xA,
+        yA,
+        xB,
+        yB,
       });
     }
   }
 
-  if (rawMatches.length === 0) {
-    return {
-      i,
-      j,
-      inliers: 0,
-      confidence: 0,
-      shiftX: 0,
-      shiftY: 0,
-      anchorIX: 0.5,
-      anchorIY: 0.5,
-      anchorJX: 0.5,
-      anchorJY: 0.5,
-      correspondences: [],
-    };
-  }
-
-  // Consensus filter (RANSAC-style 2D displacement clustering)
-  const tolSq = 0.16 * 0.16;
-  let bestInliers: typeof rawMatches = [];
-  for (let m = 0; m < rawMatches.length; m++) {
-    const ref = rawMatches[m];
-    const agree: typeof rawMatches = [];
-    for (let n = 0; n < rawMatches.length; n++) {
-      const cand = rawMatches[n];
-      const ex = cand.dx - ref.dx;
-      const ey = cand.dy - ref.dy;
-      if (ex * ex + ey * ey < tolSq) {
-        agree.push(cand);
-      }
-    }
-    if (agree.length > bestInliers.length) {
-      bestInliers = agree;
-    }
-  }
-
-  const count = bestInliers.length;
-  let sumDx = 0, sumDy = 0, sumAX = 0, sumAY = 0, sumBX = 0, sumBY = 0;
-  for (const m of bestInliers) {
-    sumDx += m.dx;
-    sumDy += m.dy;
-    sumAX += m.a.x;
-    sumAY += m.a.y;
-    sumBX += m.b.x;
-    sumBY += m.b.y;
-  }
-
-  return {
-    i,
-    j,
-    inliers: count,
-    confidence: Math.min(1, count / 10),
-    shiftX: count > 0 ? sumDx / count : 0,
-    shiftY: count > 0 ? sumDy / count : 0,
-    anchorIX: count > 0 ? sumAX / count : 0.5,
-    anchorIY: count > 0 ? sumAY / count : 0.5,
-    anchorJX: count > 0 ? sumBX / count : 0.5,
-    anchorJY: count > 0 ? sumBY / count : 0.5,
-    correspondences: bestInliers.slice(0, 8).map((m) => ({
-      ax: m.a.x,
-      ay: m.a.y,
-      bx: m.b.x,
-      by: m.b.y,
-    })),
-  };
+  return matches;
 }
 
 /**
- * Computes initial camera poses for a collection of photos based on the Photosynth capture mode.
+ * Computes initial camera poses (used ONLY as defaults before SfM registration
+ * or for completely unregistered fallback displays).
+ * Note: Panorama now sweeps strictly LEFT -> RIGHT as photo index increases.
  */
 export function computeCameraPoses(
   photoCount: number,
@@ -620,21 +593,20 @@ export function computeCameraPoses(
 
   switch (mode) {
     case 'panorama': {
-      const totalArc = Math.min(Math.PI * 1.8, photoCount * 0.42);
+      // Pure rotation nodal point at [0, 1.6, 0].
+      // fwd = (sin(theta), 0, -cos(theta)) sweeps strictly LEFT -> RIGHT as theta increases!
+      const totalArc = Math.min(Math.PI * 1.8, Math.max(0.4, (photoCount - 1) * 0.42));
       const startAngle = -totalArc / 2;
       for (let i = 0; i < photoCount; i++) {
-        const t = photoCount === 1 ? 0 : i / (photoCount - 1);
-        const yaw = startAngle + t * totalArc;
-        const radius = 0.7;
-        const posX = Math.sin(yaw) * radius;
-        const posZ = Math.cos(yaw) * radius;
-        const lookX = Math.sin(yaw) * 12;
-        const lookZ = Math.cos(yaw) * 12;
-
+        const t = photoCount <= 1 ? 0.5 : i / (photoCount - 1);
+        const theta = startAngle + t * totalArc;
+        const lookX = Math.sin(theta) * 10;
+        const lookZ = -Math.cos(theta) * 10;
         poses.push({
-          position: [posX, 1.6, posZ],
-          rotation: [0, yaw, 0],
+          position: [0, 1.6, 0],
+          rotation: [0, theta, 0],
           target: [lookX, 1.6, lookZ],
+          up: [0, 1, 0],
           fov: defaultFov,
           aspect: defaultAspect,
         });
@@ -643,18 +615,15 @@ export function computeCameraPoses(
     }
 
     case 'spin': {
-      const radius = 6.2;
+      const radius = 6.0;
       for (let i = 0; i < photoCount; i++) {
-        const theta = (i / photoCount) * Math.PI * 2;
-        const posX = Math.sin(theta) * radius;
-        const posZ = Math.cos(theta) * radius;
-        const posY = 1.6 + 0.25 * Math.sin(theta * 2);
-
+        const theta = (i / Math.max(1, photoCount)) * Math.PI * 2;
         poses.push({
-          position: [posX, posY, posZ],
+          position: [Math.sin(theta) * radius, 1.6, Math.cos(theta) * radius],
           rotation: [0, theta + Math.PI, 0],
-          target: [0, 1.5, 0],
-          fov: 45,
+          target: [0, 1.6, 0],
+          up: [0, 1, 0],
+          fov: 48,
           aspect: defaultAspect,
         });
       }
@@ -663,16 +632,14 @@ export function computeCameraPoses(
 
     case 'walk': {
       const stepDistance = 2.0;
-      const startZ = -(photoCount - 1) * stepDistance * 0.5;
+      const startZ = ((photoCount - 1) * stepDistance) * 0.5;
       for (let i = 0; i < photoCount; i++) {
-        const z = startZ + i * stepDistance;
-        const x = Math.sin(i * 0.6) * 0.4;
-        const y = 1.6;
-
+        const z = startZ - i * stepDistance;
         poses.push({
-          position: [x, y, z],
+          position: [0, 1.6, z],
           rotation: [0, 0, 0],
-          target: [0, 1.6, z + 8],
+          target: [0, 1.6, z - 8],
+          up: [0, 1, 0],
           fov: defaultFov,
           aspect: defaultAspect,
         });
@@ -684,13 +651,11 @@ export function computeCameraPoses(
       const radius = Math.max(4.8, Math.min(7.5, photoCount * 0.52));
       for (let i = 0; i < photoCount; i++) {
         const angle = (i / Math.max(1, photoCount)) * Math.PI * 1.4 - Math.PI * 0.7;
-        const posX = Math.sin(angle) * radius;
-        const posZ = Math.cos(angle) * radius;
-        const posY = 1.6 + ((i % 3) - 1) * 0.35;
         poses.push({
-          position: [posX, posY, posZ],
+          position: [Math.sin(angle) * radius, 1.6, Math.cos(angle) * radius],
           rotation: [0, angle + Math.PI, 0],
           target: [0, 1.6, 0],
+          up: [0, 1, 0],
           fov: defaultFov,
           aspect: defaultAspect,
         });
@@ -700,17 +665,15 @@ export function computeCameraPoses(
 
     case 'wall':
     default: {
-      const spacingX = 2.6;
+      const spacingX = 2.5;
       const startX = -((photoCount - 1) * spacingX) * 0.5;
       for (let i = 0; i < photoCount; i++) {
         const x = startX + i * spacingX;
-        const z = 7.0;
-        const y = 1.7;
-
         poses.push({
-          position: [x, y, z],
+          position: [x, 1.6, 6.5],
           rotation: [0, 0, 0],
-          target: [x * 0.9, 1.7, 0],
+          target: [x, 1.6, 0],
+          up: [0, 1, 0],
           fov: defaultFov,
           aspect: defaultAspect,
         });
@@ -723,9 +686,13 @@ export function computeCameraPoses(
 }
 
 /**
- * Computes an exact right-handed camera basis (forward, right, up) matching Three.js camera projection.
+ * Exact right-handed Three.js camera basis (respecting optional pose.up for true roll).
  */
-export function computeCameraBasis(position: [number, number, number], target: [number, number, number]) {
+export function computeCameraBasis(
+  position: [number, number, number],
+  target: [number, number, number],
+  upHint?: [number, number, number]
+) {
   const dx = target[0] - position[0];
   const dy = target[1] - position[1];
   const dz = target[2] - position[2];
@@ -734,18 +701,23 @@ export function computeCameraBasis(position: [number, number, number], target: [
   const fwdY = dy / fLen;
   const fwdZ = dz / fLen;
 
-  // right = normalize(forward x worldUp(0, 1, 0)) = (-fwdZ, 0, fwdX)
-  let rx = -fwdZ;
-  const ry = 0;
-  let rz = fwdX;
-  let rLen = Math.sqrt(rx * rx + rz * rz);
+  const uHintX = upHint ? upHint[0] : 0;
+  const uHintY = upHint ? upHint[1] : 1;
+  const uHintZ = upHint ? upHint[2] : 0;
+
+  // right = normalize(forward x upHint)
+  let rx = fwdY * uHintZ - fwdZ * uHintY;
+  let ry = fwdZ * uHintX - fwdX * uHintZ;
+  let rz = fwdX * uHintY - fwdY * uHintX;
+  let rLen = Math.sqrt(rx * rx + ry * ry + rz * rz);
   if (rLen < 0.001) {
-    rx = 1;
-    rz = 0;
-    rLen = 1;
+    rx = -fwdZ;
+    ry = 0;
+    rz = fwdX;
+    rLen = Math.sqrt(rx * rx + rz * rz) || 1;
   }
   const rightX = rx / rLen;
-  const rightY = ry;
+  const rightY = ry / rLen;
   const rightZ = rz / rLen;
 
   // up = right x forward
@@ -756,85 +728,6 @@ export function computeCameraBasis(position: [number, number, number], target: [
   return { fwdX, fwdY, fwdZ, rightX, rightY, rightZ, upX, upY, upZ, dist: fLen };
 }
 
-/**
- * Computes a unit world-space ray from a camera pose through normalized image coordinate (u, v in [0..1]).
- */
-function rayFromImagePoint(pose: CameraPose, u: number, v: number): {
-  ox: number; oy: number; oz: number;
-  dx: number; dy: number; dz: number;
-} {
-  const { position, target, fov, aspect } = pose;
-  const { fwdX, fwdY, fwdZ, rightX, rightY, rightZ, upX, upY, upZ } = computeCameraBasis(position, target);
-  const halfTan = Math.tan(((fov || 50) * Math.PI) / 360);
-  const nx = (u - 0.5) * 2 * halfTan * (aspect || 1.33);
-  const ny = (0.5 - v) * 2 * halfTan;
-
-  const rx = fwdX + rightX * nx + upX * ny;
-  const ry = fwdY + rightY * nx + upY * ny;
-  const rz = fwdZ + rightZ * nx + upZ * ny;
-  const len = Math.sqrt(rx * rx + ry * ry + rz * rz) || 1;
-
-  return {
-    ox: position[0],
-    oy: position[1],
-    oz: position[2],
-    dx: rx / len,
-    dy: ry / len,
-    dz: rz / len,
-  };
-}
-
-/**
- * Closest-point midpoint triangulation between two 3D rays.
- * Returns null if rays are nearly parallel or intersect behind either camera.
- */
-function triangulateTwoRays(
-  r1: { ox: number; oy: number; oz: number; dx: number; dy: number; dz: number },
-  r2: { ox: number; oy: number; oz: number; dx: number; dy: number; dz: number }
-): { x: number; y: number; z: number; depth1: number; depth2: number } | null {
-  const w0x = r1.ox - r2.ox;
-  const w0y = r1.oy - r2.oy;
-  const w0z = r1.oz - r2.oz;
-
-  const a = r1.dx * r1.dx + r1.dy * r1.dy + r1.dz * r1.dz;
-  const b = r1.dx * r2.dx + r1.dy * r2.dy + r1.dz * r2.dz;
-  const c = r2.dx * r2.dx + r2.dy * r2.dy + r2.dz * r2.dz;
-  const d = r1.dx * w0x + r1.dy * w0y + r1.dz * w0z;
-  const e = r2.dx * w0x + r2.dy * w0y + r2.dz * w0z;
-
-  const denom = a * c - b * b;
-  if (Math.abs(denom) < 0.015) return null; // nearly parallel rays
-
-  const t1 = (b * e - c * d) / denom;
-  const t2 = (a * e - b * d) / denom;
-
-  if (t1 < 1.2 || t2 < 1.2 || t1 > 18 || t2 > 18) return null;
-
-  const p1x = r1.ox + r1.dx * t1;
-  const p1y = r1.oy + r1.dy * t1;
-  const p1z = r1.oz + r1.dz * t1;
-
-  const p2x = r2.ox + r2.dx * t2;
-  const p2y = r2.oy + r2.dy * t2;
-  const p2z = r2.oz + r2.dz * t2;
-
-  // Reject huge ray skew
-  const skew = Math.hypot(p1x - p2x, p1y - p2y, p1z - p2z);
-  if (skew > 3.2) return null;
-
-  return {
-    x: (p1x + p2x) * 0.5,
-    y: (p1y + p2y) * 0.5,
-    z: (p1z + p2z) * 0.5,
-    depth1: t1,
-    depth2: t2,
-  };
-}
-
-/**
- * Converts yaw/pitch angles (degrees) into a right-handed Three.js camera lookAt target.
- * yaw=0 -> -Z, yaw=+90 -> -X, pitch=+ -> +Y
- */
 function anglesToTarget(
   pos: [number, number, number],
   yawDeg: number,
@@ -850,47 +743,45 @@ function anglesToTarget(
   return [pos[0] + fx * dist, pos[1] + fy * dist, pos[2] + fz * dist];
 }
 
-/**
- * Gently separates camera markers that ended up almost on top of each other
- * so orbiting never places a neighboring sphere right inside the active camera lens.
- */
-function enforceMinCameraSpacing(photos: SynthPhoto[], minDist: number = 1.05): void {
-  for (let iter = 0; iter < 5; iter++) {
-    for (let i = 0; i < photos.length; i++) {
-      for (let j = i + 1; j < photos.length; j++) {
-        const pi = photos[i].pose.position;
-        const pj = photos[j].pose.position;
-        const dx = pj[0] - pi[0];
-        const dy = pj[1] - pi[1];
-        const dz = pj[2] - pi[2];
-        const d = Math.hypot(dx, dy, dz);
-        if (d < minDist) {
-          const safeD = d > 0.001 ? d : 0.001;
-          const push = (minDist - safeD) * 0.5;
-          const nx = d > 0.001 ? dx / safeD : (j % 2 === 0 ? 1 : -1);
-          const nz = d > 0.001 ? dz / safeD : (i % 2 === 0 ? 0.5 : -0.5);
-          const ny = d > 0.001 ? dy / safeD : 0;
+function buildPointCloudArrays(
+  points3D: Array<{ pos: Vec3; color: [number, number, number] }>
+): {
+  points: Float32Array;
+  pointColors: Float32Array;
+  bounds: { min: [number, number, number]; max: [number, number, number] };
+} {
+  const posArr: number[] = [];
+  const colArr: number[] = [];
+  let minX = Infinity, minY = Infinity, minZ = Infinity;
+  let maxX = -Infinity, maxY = -Infinity, maxZ = -Infinity;
 
-          pi[0] -= nx * push;
-          pi[1] -= ny * push * 0.3;
-          pi[2] -= nz * push;
-          photos[i].pose.target[0] -= nx * push * 0.35;
-          photos[i].pose.target[2] -= nz * push * 0.35;
-
-          pj[0] += nx * push;
-          pj[1] += ny * push * 0.3;
-          pj[2] += nz * push;
-          photos[j].pose.target[0] += nx * push * 0.35;
-          photos[j].pose.target[2] += nz * push * 0.35;
-        }
-      }
-    }
+  for (const pt of points3D) {
+    const [x, y, z] = pt.pos;
+    if (!Number.isFinite(x) || !Number.isFinite(y) || !Number.isFinite(z)) continue;
+    posArr.push(x, y, z);
+    colArr.push(srgbToLinear(pt.color[0]), srgbToLinear(pt.color[1]), srgbToLinear(pt.color[2]));
+    if (x < minX) minX = x;
+    if (x > maxX) maxX = x;
+    if (y < minY) minY = y;
+    if (y > maxY) maxY = y;
+    if (z < minZ) minZ = z;
+    if (z > maxZ) maxZ = z;
   }
+
+  return {
+    points: new Float32Array(posArr),
+    pointColors: new Float32Array(colArr),
+    bounds: {
+      min: [minX === Infinity ? -6 : minX, minY === Infinity ? -2 : minY, minZ === Infinity ? -6 : minZ],
+      max: [maxX === -Infinity ? 6 : maxX, maxY === -Infinity ? 5 : maxY, maxZ === -Infinity ? 6 : maxZ],
+    },
+  };
 }
 
 /**
- * Projects triangulated tie-points from real correspondences PLUS coherent per-camera
- * RGB surface points aligned to the triangulated depth of each photo.
+ * Reconstructs ONLY genuinely triangulated multi-view 3D points from a dataset's
+ * current poses and verified correspondences (ZERO fake flat-plane padding!).
+ * Also computes per-photo dominant scene planes for accurate wall projection.
  */
 export function reconstructPointCloud(
   photos: SynthPhoto[],
@@ -899,138 +790,242 @@ export function reconstructPointCloud(
   points: Float32Array;
   pointColors: Float32Array;
   bounds: { min: [number, number, number]; max: [number, number, number] };
+  reprojectionErrorPx: number | null;
+  triangulatedCount: number;
 } {
-  const pointPositions: number[] = [];
-  const pointColorsArr: number[] = [];
-  const photoDepthSamples: number[][] = photos.map(() => []);
-
-  let minX = Infinity, minY = Infinity, minZ = Infinity;
-  let maxX = -Infinity, maxY = -Infinity, maxZ = -Infinity;
-
-  const updateBounds = (x: number, y: number, z: number) => {
-    if (x < minX) minX = x;
-    if (x > maxX) maxX = x;
-    if (y < minY) minY = y;
-    if (y > maxY) maxY = y;
-    if (z < minZ) minZ = z;
-    if (z > maxZ) maxZ = z;
-  };
-
-  // Pass 1: Triangulate true 3D tie-points from matched photo correspondences
   const photoById = new Map<string, SynthPhoto>();
   photos.forEach((p) => photoById.set(p.id, p));
 
+  const exts = photos.map((p) => poseToExtrinsics(p.pose, true));
+  const points3D: Array<{ pos: Vec3; color: [number, number, number] }> = [];
+  const photoTriPts: Array<Array<{ u: number; v: number; pos: Vec3 }>> = photos.map(() => []);
+
+  let sumSq = 0;
+  let obsCount = 0;
   const seenPairs = new Set<string>();
-  photos.forEach((photoA) => {
-    (photoA.overlaps || []).forEach((ov) => {
+
+  for (const photoA of photos) {
+    for (const ov of photoA.overlaps || []) {
       const photoB = photoById.get(ov.neighborId);
-      if (!photoB) return;
+      if (!photoB) continue;
       const key = photoA.index < photoB.index ? `${photoA.index}-${photoB.index}` : `${photoB.index}-${photoA.index}`;
-      if (seenPairs.has(key)) return;
+      if (seenPairs.has(key)) continue;
       seenPairs.add(key);
 
-      (ov.correspondences || []).forEach((corr) => {
-        const r1 = rayFromImagePoint(photoA.pose, corr.ax, corr.ay);
-        const r2 = rayFromImagePoint(photoB.pose, corr.bx, corr.by);
-        const tri = triangulateTwoRays(r1, r2);
-        if (tri) {
-          photoDepthSamples[photoA.index].push(tri.depth1);
-          photoDepthSamples[photoB.index].push(tri.depth2);
+      const extA = exts[photoA.index];
+      const extB = exts[photoB.index];
 
-          // Sample nearest keypoint color for authentic tie-point tint
-          let bestColor: [number, number, number] = [0.85, 0.92, 0.95];
-          let bestD2 = Infinity;
-          for (const kp of photoA.keypoints) {
-            const dx = kp.x - corr.ax;
-            const dy = kp.y - corr.ay;
-            const d2 = dx * dx + dy * dy;
-            if (d2 < bestD2) {
-              bestD2 = d2;
-              bestColor = kp.color;
-            }
+      for (const corr of ov.correspondences || []) {
+        const [xA, yA] = uvToCamXY(corr.ax, corr.ay, extA.fovDeg, extA.aspect);
+        const [xB, yB] = uvToCamXY(corr.bx, corr.by, extB.fovDeg, extB.aspect);
+
+        let X = triangulateDLT([
+          { R: extA.R, C: extA.C, x: xA, y: yA },
+          { R: extB.R, C: extB.C, x: xB, y: yB },
+        ]);
+        if (!X) continue;
+        X = refinePoint3D(X, [
+          { ext: extA, u: corr.ax, v: corr.ay },
+          { ext: extB, u: corr.bx, v: corr.by },
+        ]);
+
+        const eA = reprojectionErrorPx(extA, X, corr.ax, corr.ay);
+        const eB = reprojectionErrorPx(extB, X, corr.bx, corr.by);
+        if (eA === null || eB === null) continue;
+        if (eA > 18 && mode !== 'panorama') continue;
+        if (eB > 18 && mode !== 'panorama') continue;
+
+        sumSq += eA * eA + eB * eB;
+        obsCount += 2;
+
+        // Sample nearest keypoint color
+        let bestColor: [number, number, number] = [0.85, 0.92, 0.95];
+        let bestD2 = Infinity;
+        for (const kp of photoA.keypoints) {
+          const d2 = (kp.x - corr.ax) ** 2 + (kp.y - corr.ay) ** 2;
+          if (d2 < bestD2) {
+            bestD2 = d2;
+            bestColor = kp.color;
           }
-          pointPositions.push(tri.x, tri.y, tri.z);
-          pointColorsArr.push(
-            srgbToLinear(Math.min(1, bestColor[0] * 1.1)),
-            srgbToLinear(Math.min(1, bestColor[1] * 1.1)),
-            srgbToLinear(Math.min(1, bestColor[2] * 1.1))
-          );
-          updateBounds(tri.x, tri.y, tri.z);
         }
-      });
-    });
-  });
 
-  // Pass 2: Project every photo's extracted keypoints using its triangulated depth (or mode default)
-  photos.forEach((photo) => {
-    const { position, target, fov, aspect } = photo.pose;
-    const fovRad = (fov * Math.PI) / 180;
-    const halfTan = Math.tan(fovRad / 2);
-    const photoAspect = aspect || 1.33;
-
-    const { fwdX, fwdY, fwdZ, rightX, rightY, rightZ, upX, upY, upZ, dist } = computeCameraBasis(position, target);
-    const samples = photoDepthSamples[photo.index];
-    const medianDepth =
-      samples.length > 0
-        ? [...samples].sort((a, b) => a - b)[Math.floor(samples.length / 2)]
-        : null;
-
-    photo.keypoints.forEach((kp) => {
-      const nx = (kp.x - 0.5) * 2;
-      const ny = (0.5 - kp.y) * 2;
-
-      let depth = medianDepth ?? dist;
-      if (mode === 'panorama') {
-        depth = (medianDepth ?? 7.2) + (1 - Math.abs(ny)) * 0.65;
-      } else if (mode === 'spin') {
-        depth = (medianDepth ?? dist * 0.92) + Math.cos(kp.x * 10) * 0.16;
-      } else if (mode === 'walk') {
-        depth = (medianDepth ?? 4.8) + (0.65 - kp.y) * 2.8;
-      } else if (mode === 'wall') {
-        const zDelta = target[2] - position[2];
-        const tPlane = Math.abs(fwdZ) > 0.05 ? Math.abs(position[2] / fwdZ) : Math.abs(zDelta || 7.0);
-        depth = medianDepth ?? Math.max(2.5, Math.min(12, tPlane));
-      } else if (mode === 'freeform') {
-        depth = Math.max(2.6, Math.min(9.5, medianDepth ?? dist * 0.95));
+        points3D.push({ pos: X, color: bestColor });
+        photoTriPts[photoA.index].push({ u: corr.ax, v: corr.ay, pos: X });
+        photoTriPts[photoB.index].push({ u: corr.bx, v: corr.by, pos: X });
       }
+    }
+  }
 
-      const halfH = halfTan * depth;
-      const halfW = halfH * photoAspect;
-
-      const px = position[0] + fwdX * depth + rightX * (nx * halfW) + upX * (ny * halfH);
-      const py = position[1] + fwdY * depth + rightY * (nx * halfW) + upY * (ny * halfH);
-      const pz = position[2] + fwdZ * depth + rightZ * (nx * halfW) + upZ * (ny * halfH);
-
-      pointPositions.push(px, py, pz);
-      pointColorsArr.push(
-        srgbToLinear(kp.color[0]),
-        srgbToLinear(kp.color[1]),
-        srgbToLinear(kp.color[2])
-      );
-      updateBounds(px, py, pz);
-    });
+  // Fit dominant 3D scene plane for each photo from its genuinely triangulated points
+  photos.forEach((p, idx) => {
+    p.triangulatedPts = photoTriPts[idx];
+    p.scenePlane = fitDominantScenePlane(exts[idx], photoTriPts[idx]);
   });
 
+  const { points, pointColors, bounds } = buildPointCloudArrays(points3D);
   return {
-    points: new Float32Array(pointPositions),
-    pointColors: new Float32Array(pointColorsArr),
-    bounds: {
-      min: [minX === Infinity ? -10 : minX, minY === Infinity ? -5 : minY, minZ === Infinity ? -10 : minZ],
-      max: [maxX === -Infinity ? 10 : maxX, maxY === -Infinity ? 15 : maxY, maxZ === -Infinity ? 10 : maxZ],
-    },
+    points,
+    pointColors,
+    bounds,
+    reprojectionErrorPx: obsCount > 0 ? Math.sqrt(sumSq / obsCount) : null,
+    triangulatedCount: points3D.length,
   };
 }
 
 /**
- * Applies neural vision poses + overlap correspondences to a list of SynthPhotos.
+ * Applies verified pair matches & real SfM Bundle Adjustment results onto the SynthPhoto array.
  */
-function applyNeuralSolution(
+function applyVerifiedGraphAndSfM(
   photos: SynthPhoto[],
-  neural: NeuralMatchResponse
-): { totalCorrespondences: number; pairCount: number } {
+  verifiedPairs: VerifiedPair[],
+  tracks: MultiViewTrack[],
+  mode: CaptureMode,
+  preserveInitialPoses: boolean
+) {
   const n = photos.length;
+  const sfm = reconstructSfMScene(photos, verifiedPairs, tracks, mode, {
+    preserveInitialPoses,
+    allowPanoramaAutoDetect: true,
+    baIterations: 28,
+    maxReprojErrorPx: 10.0,
+  });
 
-  // 1. Apply 3D camera poses (position, yaw, pitch, fov)
+  // Update poses, registration status, triangulatedPts, and fitted 3D scenePlanes
+  for (let i = 0; i < n; i++) {
+    photos[i].pose = sfm.poses[i];
+    photos[i].registered = sfm.registered[i];
+    photos[i].triangulatedPts = sfm.photoTriPoints[i];
+    photos[i].scenePlane = sfm.scenePlanes[i];
+  }
+
+  // Rebuild overlap links strictly from geometrically verified pairs
+  const links: OverlapLink[][] = Array.from({ length: n }, () => []);
+  let totalMatches = 0;
+
+  for (const vp of verifiedPairs) {
+    totalMatches += vp.inliers.length;
+    const avgShiftX = vp.inliers.reduce((s, m) => s + (m.uB - m.uA), 0) / vp.inliers.length;
+    const avgShiftY = vp.inliers.reduce((s, m) => s + (m.vB - m.vA), 0) / vp.inliers.length;
+    const anchorAX = vp.inliers.reduce((s, m) => s + m.uA, 0) / vp.inliers.length;
+    const anchorAY = vp.inliers.reduce((s, m) => s + m.vA, 0) / vp.inliers.length;
+    const anchorBX = vp.inliers.reduce((s, m) => s + m.uB, 0) / vp.inliers.length;
+    const anchorBY = vp.inliers.reduce((s, m) => s + m.vB, 0) / vp.inliers.length;
+    const conf = Math.min(1, vp.inliers.length / 24);
+
+    const corrsIJ: PointCorrespondence[] = vp.inliers.slice(0, 18).map((m) => ({
+      ax: m.uA,
+      ay: m.vA,
+      bx: m.uB,
+      by: m.vB,
+    }));
+    const corrsJI: PointCorrespondence[] = vp.inliers.slice(0, 18).map((m) => ({
+      ax: m.uB,
+      ay: m.vB,
+      bx: m.uA,
+      by: m.vA,
+    }));
+
+    links[vp.i].push({
+      neighborId: photos[vp.j].id,
+      matchCount: vp.inliers.length,
+      shiftX: avgShiftX,
+      shiftY: avgShiftY,
+      anchorX: anchorAX,
+      anchorY: anchorAY,
+      confidence: conf,
+      correspondences: corrsIJ,
+    });
+    links[vp.j].push({
+      neighborId: photos[vp.i].id,
+      matchCount: vp.inliers.length,
+      shiftX: -avgShiftX,
+      shiftY: -avgShiftY,
+      anchorX: anchorBX,
+      anchorY: anchorBY,
+      confidence: conf,
+      correspondences: corrsJI,
+    });
+  }
+
+  for (let i = 0; i < n; i++) {
+    links[i].sort((a, b) => b.matchCount - a.matchCount);
+    const top = links[i].slice(0, 8);
+    photos[i].overlaps = top;
+    photos[i].neighbors = top.map((o) => o.neighborId);
+  }
+
+  const { points, pointColors, bounds } = buildPointCloudArrays(sfm.points3D);
+  return {
+    sfm,
+    points,
+    pointColors,
+    bounds,
+    totalMatches,
+    pairCount: verifiedPairs.length,
+  };
+}
+
+/**
+ * Formats a real RMS reprojection error honestly: "0.42 px" or "—" if no valid reconstruction exists.
+ */
+export function formatReprojError(px: number | null | undefined): string {
+  if (px === null || px === undefined || !Number.isFinite(px)) return '—';
+  return `${px.toFixed(2)} px`;
+}
+
+/**
+ * Matches all pairs locally using rotation-invariant SIFT-like descriptors + Homography/Essential RANSAC.
+ */
+function matchAllPairsLocally(
+  photos: SynthPhoto[],
+  descriptorsList: Float32Array[][],
+  mode: CaptureMode
+): { verifiedPairs: VerifiedPair[]; tracks: MultiViewTrack[] } {
+  const n = photos.length;
+  const verifiedPairs: VerifiedPair[] = [];
+  const preferHomography = mode === 'panorama' || mode === 'wall';
+
+  for (let i = 0; i < n; i++) {
+    for (let j = i + 1; j < n; j++) {
+      const raw = matchDescriptorsMutual(
+        photos[i].keypoints,
+        descriptorsList[i],
+        photos[i].pose.aspect || 1.33,
+        photos[i].pose.fov || 50,
+        photos[j].keypoints,
+        descriptorsList[j],
+        photos[j].pose.aspect || 1.33,
+        photos[j].pose.fov || 50
+      );
+      if (raw.length < 8) continue;
+
+      const avgFov = ((photos[i].pose.fov || 50) + (photos[j].pose.fov || 50)) * 0.5;
+      const avgAsp = ((photos[i].pose.aspect || 1.33) + (photos[j].pose.aspect || 1.33)) * 0.5;
+      const verified = verifyPairGeometry(i, j, raw, avgFov, avgAsp, 8, preferHomography);
+      if (verified) {
+        verifiedPairs.push(verified);
+      }
+    }
+  }
+
+  const tracks = buildTracksFromVerifiedPairs(photos, verifiedPairs);
+  return { verifiedPairs, tracks };
+}
+
+/**
+ * Builds a VerifiedPair graph from Gemini Neural AI correspondences, strictly checking
+ * geometry with Homography/Essential RANSAC and preserving neural pose priors.
+ */
+function integrateNeuralSolutionWithSfM(
+  photos: SynthPhoto[],
+  neural: NeuralMatchResponse,
+  localPairs: VerifiedPair[],
+  mode: CaptureMode
+): { verifiedPairs: VerifiedPair[]; tracks: MultiViewTrack[]; hasNeuralPriors: boolean } {
+  const n = photos.length;
+  let hasNeuralPriors = false;
+
+  // Apply neural pose estimates strictly as INITIAL priors (BA will optimize them!)
   for (const np of neural.poses) {
     const photo = photos[np.index];
     if (!photo) continue;
@@ -1040,254 +1035,117 @@ function applyNeuralSolution(
       position: pos,
       rotation: [(np.pitchDeg * Math.PI) / 180, (np.yawDeg * Math.PI) / 180, 0],
       target,
-      fov: np.fovDeg,
+      up: [0, 1, 0],
+      fov: np.fovDeg || photo.pose.fov || 50,
       aspect: photo.pose.aspect || 1.33,
     };
-    if (np.zone) {
-      photo.description = np.zone;
-    }
+    if (np.zone) photo.description = np.zone;
+    hasNeuralPriors = true;
   }
 
-  enforceMinCameraSpacing(photos, 1.15);
+  // Merge verified local pairs with neural pairs (converting neural correspondences into CalibratedMatch)
+  const pairMap = new Map<string, VerifiedPair>();
+  localPairs.forEach((p) => pairMap.set(`${p.i}-${p.j}`, p));
 
-  // 2. Build overlap links directly from neural pairs
-  const links: OverlapLink[][] = Array.from({ length: n }, () => []);
-  let totalCorrespondences = 0;
+  const extraTracks: MultiViewTrack[] = [];
+  let extraId = 100000;
 
-  const validPairs = neural.pairs
-    .filter((p) => p.i >= 0 && p.j >= 0 && p.i < n && p.j < n && p.i !== p.j)
-    .sort((a, b) => b.confidence - a.confidence);
-
-  for (const pair of validPairs) {
+  for (const pair of neural.pairs) {
+    if (pair.i < 0 || pair.j < 0 || pair.i >= n || pair.j >= n || pair.i === pair.j) continue;
+    const i = Math.min(pair.i, pair.j);
+    const j = Math.max(pair.i, pair.j);
+    const flip = pair.i > pair.j;
     const corr = pair.correspondences || [];
-    const matchCount = Math.max(corr.length, Math.round(pair.confidence * 10));
-    totalCorrespondences += corr.length || 1;
+    if (corr.length === 0) continue;
 
-    const anchorAX =
-      corr.length > 0 ? corr.reduce((s, c) => s + c.ax, 0) / corr.length : 0.5 + pair.shiftX * -0.25;
-    const anchorAY =
-      corr.length > 0 ? corr.reduce((s, c) => s + c.ay, 0) / corr.length : 0.5 + pair.shiftY * -0.25;
-    const anchorBX =
-      corr.length > 0 ? corr.reduce((s, c) => s + c.bx, 0) / corr.length : 0.5 + pair.shiftX * 0.25;
-    const anchorBY =
-      corr.length > 0 ? corr.reduce((s, c) => s + c.by, 0) / corr.length : 0.5 + pair.shiftY * 0.25;
-
-    links[pair.i].push({
-      neighborId: photos[pair.j].id,
-      matchCount,
-      shiftX: pair.shiftX,
-      shiftY: pair.shiftY,
-      anchorX: Math.max(0.1, Math.min(0.9, anchorAX)),
-      anchorY: Math.max(0.1, Math.min(0.9, anchorAY)),
-      confidence: pair.confidence,
-      sharedLandmarks: pair.sharedLandmarks,
-      correspondences: corr,
+    const pI = photos[i];
+    const pJ = photos[j];
+    const calMatches: CalibratedMatch[] = corr.map((c, idx) => {
+      const uA = flip ? c.bx : c.ax;
+      const vA = flip ? c.by : c.ay;
+      const uB = flip ? c.ax : c.bx;
+      const vB = flip ? c.ay : c.by;
+      const [xA, yA] = uvToCamXY(uA, vA, pI.pose.fov, pI.pose.aspect);
+      const [xB, yB] = uvToCamXY(uB, vB, pJ.pose.fov, pJ.pose.aspect);
+      return { idxA: 10000 + idx, idxB: 10000 + idx, uA, vA, uB, vB, xA, yA, xB, yB };
     });
 
-    links[pair.j].push({
-      neighborId: photos[pair.i].id,
-      matchCount,
-      shiftX: -pair.shiftX,
-      shiftY: -pair.shiftY,
-      anchorX: Math.max(0.1, Math.min(0.9, anchorBX)),
-      anchorY: Math.max(0.1, Math.min(0.9, anchorBY)),
-      confidence: pair.confidence,
-      sharedLandmarks: pair.sharedLandmarks,
-      correspondences: corr.map((c) => ({
-        ax: c.bx,
-        ay: c.by,
-        bx: c.ax,
-        by: c.ay,
-        label: c.label,
-      })),
-    });
-  }
-
-  for (let i = 0; i < n; i++) {
-    links[i].sort((a, b) => (b.confidence ?? 0) - (a.confidence ?? 0));
-    const topOverlaps = links[i].slice(0, 6);
-    photos[i].overlaps = topOverlaps;
-    photos[i].neighbors = topOverlaps.map((o) => o.neighborId);
-  }
-
-  return { totalCorrespondences, pairCount: validPairs.length };
-}
-
-/**
- * Applies local 48-dim mutual gradient matching + rotational freeform MST registration.
- */
-function applyLocalSolution(
-  photos: SynthPhoto[],
-  descriptorsList: Float32Array[][],
-  mode: CaptureMode
-): { totalMatched: number; pairCount: number } {
-  const n = photos.length;
-  const pairMatches: PairwiseMatch[] = [];
-  const matchMatrix: Array<Array<PairwiseMatch | null>> = Array.from({ length: n }, () =>
-    new Array(n).fill(null)
-  );
-  let totalMatched = 0;
-
-  for (let i = 0; i < n; i++) {
-    for (let j = i + 1; j < n; j++) {
-      const m = matchPhotoPair(
-        photos[i].keypoints,
-        descriptorsList[i],
-        photos[j].keypoints,
-        descriptorsList[j],
+    const key = `${i}-${j}`;
+    const existing = pairMap.get(key);
+    if (!existing && calMatches.length >= 4) {
+      // Geometrically verify neural pair via Homography/Essential RANSAC
+      const avgFov = (pI.pose.fov + pJ.pose.fov) * 0.5;
+      const avgAsp = (pI.pose.aspect + pJ.pose.aspect) * 0.5;
+      const verified = verifyPairGeometry(
         i,
-        j
+        j,
+        calMatches,
+        avgFov,
+        avgAsp,
+        Math.min(4, calMatches.length),
+        mode === 'panorama'
       );
-      matchMatrix[i][j] = m;
-      matchMatrix[j][i] = {
-        i: j,
-        j: i,
-        inliers: m.inliers,
-        confidence: m.confidence,
-        shiftX: -m.shiftX,
-        shiftY: -m.shiftY,
-        anchorIX: m.anchorJX,
-        anchorIY: m.anchorJY,
-        anchorJX: m.anchorIX,
-        anchorJY: m.anchorIY,
-        correspondences: m.correspondences.map((c) => ({
-          ax: c.bx,
-          ay: c.by,
-          bx: c.ax,
-          by: c.ay,
-        })),
-      };
-      if (m.inliers >= 2) {
-        pairMatches.push(m);
-        totalMatched += m.inliers;
+      if (verified) {
+        pairMap.set(key, verified);
+      }
+    }
+
+    // Add neural landmark correspondences as lower-weight soft tracks if verified
+    if (pairMap.has(key)) {
+      for (const c of calMatches) {
+        extraTracks.push({
+          id: extraId++,
+          observations: [
+            { photoIdx: i, kpIdx: c.idxA, u: c.uA, v: c.vA, weight: 0.85 },
+            { photoIdx: j, kpIdx: c.idxB, u: c.uB, v: c.vB, weight: 0.85 },
+          ],
+          pos: null,
+          color: [0.8, 0.95, 1.0],
+        });
       }
     }
   }
 
-  const overlapLinks: OverlapLink[][] = Array.from({ length: n }, () => []);
-  for (let i = 0; i < n; i++) {
-    const ranked = matchMatrix[i]
-      .filter((m): m is PairwiseMatch => m !== null && m.inliers >= 2)
-      .sort((a, b) => b.inliers - a.inliers)
-      .slice(0, 5);
-
-    ranked.forEach((m) => {
-      overlapLinks[i].push({
-        neighborId: photos[m.j].id,
-        matchCount: m.inliers,
-        shiftX: m.shiftX,
-        shiftY: m.shiftY,
-        anchorX: m.anchorIX,
-        anchorY: m.anchorIY,
-        confidence: m.confidence,
-        correspondences: m.correspondences,
-      });
-    });
-
-    photos[i].overlaps = overlapLinks[i];
-    photos[i].neighbors = overlapLinks[i].map((o) => o.neighborId);
-  }
-
-  // Rotational + positional MST pose registration for freeform capture
-  if (mode === 'freeform' && n > 1 && pairMatches.length > 0) {
-    const scores = photos.map((_, idx) =>
-      matchMatrix[idx].reduce((acc, m) => acc + (m ? m.inliers : 0), 0)
-    );
-    const rootIdx = scores.indexOf(Math.max(...scores));
-    const placed = new Set<number>([rootIdx]);
-    const angles = new Array<{ yaw: number; pitch: number }>(n).fill({ yaw: 0, pitch: 0 });
-
-    photos[rootIdx].pose.position = [0, 1.6, 5.2];
-    photos[rootIdx].pose.target = [0, 1.6, 0];
-    photos[rootIdx].pose.rotation = [0, 0, 0];
-    angles[rootIdx] = { yaw: 0, pitch: 0 };
-
-    const sortedEdges = [...pairMatches].sort((a, b) => b.inliers - a.inliers);
-    let progressed = true;
-    while (placed.size < n && progressed) {
-      progressed = false;
-      for (const edge of sortedEdges) {
-        const hasI = placed.has(edge.i);
-        const hasJ = placed.has(edge.j);
-        if (hasI === hasJ) continue;
-
-        const parentIdx = hasI ? edge.i : edge.j;
-        const childIdx = hasI ? edge.j : edge.i;
-        const rel = matchMatrix[parentIdx][childIdx]!;
-        const parentPose = photos[parentIdx].pose;
-        const parentAng = angles[parentIdx];
-
-        // Combine subtle camera orbit rotation + lateral step from measured feature shift
-        const yawDelta = Math.max(-36, Math.min(36, rel.shiftX * 48));
-        const pitchDelta = Math.max(-22, Math.min(22, rel.shiftY * 32));
-        const childYaw = parentAng.yaw + yawDelta;
-        const childPitch = Math.max(-45, Math.min(45, parentAng.pitch + pitchDelta));
-
-        const stepX = Math.max(-2.6, Math.min(2.6, -rel.shiftX * 3.4));
-        const stepY = Math.max(-1.4, Math.min(1.4, rel.shiftY * 2.0));
-        const stepZ = ((placed.size % 3) - 1) * 0.45;
-
-        const pos: [number, number, number] = [
-          parentPose.position[0] + (Math.abs(stepX) < 0.35 ? (childIdx % 2 === 0 ? 1.25 : -1.25) : stepX),
-          Math.max(0.7, Math.min(3.5, parentPose.position[1] + stepY)),
-          parentPose.position[2] + stepZ,
-        ];
-        photos[childIdx].pose.position = pos;
-        photos[childIdx].pose.target = anglesToTarget(pos, childYaw, childPitch, 5.2);
-        photos[childIdx].pose.rotation = [(childPitch * Math.PI) / 180, (childYaw * Math.PI) / 180, 0];
-        angles[childIdx] = { yaw: childYaw, pitch: childPitch };
-        placed.add(childIdx);
-        progressed = true;
-        break;
-      }
-    }
-
-    // Place any completely unmatched photos neatly on an outer arc so they never collide with photo #1
-    let outlier = 0;
-    for (let i = 0; i < n; i++) {
-      if (!placed.has(i)) {
-        const ang = (outlier * 0.55) + 0.9;
-        const pos: [number, number, number] = [Math.sin(ang) * 6.5, 1.6, Math.cos(ang) * 6.5];
-        photos[i].pose.position = pos;
-        photos[i].pose.target = [0, 1.6, 0];
-        photos[i].pose.rotation = [0, ang + Math.PI, 0];
-        outlier++;
-      }
-    }
-  }
-
-  enforceMinCameraSpacing(photos, 1.1);
-  return { totalMatched, pairCount: pairMatches.length };
+  const mergedPairs = Array.from(pairMap.values());
+  const localTracks = buildTracksFromVerifiedPairs(photos, localPairs);
+  return {
+    verifiedPairs: mergedPairs,
+    tracks: [...localTracks, ...extraTracks],
+    hasNeuralPriors,
+  };
 }
 
 /**
- * Builds a complete SynthDataset from uploaded files using either:
- * - 'neural': Server-side Gemini Vision semantic correspondence & 3D pose estimation (all-weather, cross-time)
- * - 'local': Upgraded 48-dim illumination-normalized gradient + multi-scale mutual matching
+ * Builds a complete SynthDataset from uploaded files using REAL Structure-from-Motion:
+ * - Rotation-aligned SIFT-like feature extraction & mutual Lowe-ratio matching
+ * - Homography & Essential Matrix RANSAC verification (rejects unrelated images!)
+ * - Pure-rotation spherical BA for panoramas (zero forced camera separation!)
+ * - Incremental 3D SfM + sparse Schur-complement Levenberg-Marquardt Bundle Adjustment
+ * - Per-photo dominant 3D scene-plane fitting for exact wall projection
  */
 export async function createSynthFromUploads(
   files: File[],
   title: string,
   mode: CaptureMode,
   onProgress?: (step: 'detecting' | 'matching' | 'triangulating', percent: number, message: string) => void,
-  engine: MatcherEngine = 'neural'
+  engine: MatcherEngine = 'local'
 ): Promise<SynthDataset> {
   const photos: SynthPhoto[] = [];
   const descriptorsList: Float32Array[][] = [];
   const poses = computeCameraPoses(files.length, mode);
 
-  onProgress?.('detecting', 10, 'Extracting local contrast-normalized keypoints...');
+  onProgress?.('detecting', 8, 'Extracting rotation-invariant SIFT-like features...');
 
   for (let i = 0; i < files.length; i++) {
     const file = files[i];
     const url = URL.createObjectURL(file);
-    const { keypoints, descriptors, aspect } = await extractImageFeatures(url, 220);
+    const { keypoints, descriptors, aspect } = await extractImageFeatures(url, 320);
 
-    const percent = 10 + Math.floor(((i + 1) / files.length) * 28);
+    const percent = 8 + Math.floor(((i + 1) / files.length) * 28);
     onProgress?.(
       'detecting',
       percent,
-      `Analyzed ${i + 1}/${files.length} images (${keypoints.length} features)`
+      `Extracted ${keypoints.length} features from ${i + 1}/${files.length} images`
     );
 
     const pose = { ...poses[i], aspect };
@@ -1306,71 +1164,76 @@ export async function createSynthFromUploads(
     descriptorsList.push(descriptors);
   }
 
-  let totalMatched = 0;
-  let pairCount = 0;
+  onProgress?.('matching', 42, 'Matching features & verifying geometry (Homography / Essential RANSAC)...');
+  await new Promise((r) => setTimeout(r, 15));
+
+  const localRes = matchAllPairsLocally(photos, descriptorsList, mode);
+  let verifiedPairs = localRes.verifiedPairs;
+  let tracks = localRes.tracks;
   let sceneSummary = '';
+  let preserveInitialPoses = false;
 
   if (engine === 'neural') {
-    onProgress?.('matching', 48, 'Running Neural AI Matching across lighting, angles & landmarks...');
+    onProgress?.('matching', 58, 'Querying Neural AI Vision for cross-lighting correspondences...');
     const neural = await runNeuralMatching(photos, mode);
     sceneSummary = neural.sceneSummary;
-    const applied = applyNeuralSolution(photos, neural);
-    totalMatched = applied.totalCorrespondences;
-    pairCount = applied.pairCount;
-    onProgress?.(
-      'matching',
-      80,
-      `Neural matcher linked ${pairCount} overlapping pairs with ${totalMatched} landmark correspondences.`
-    );
-  } else {
-    onProgress?.('matching', 50, 'Matching illumination-normalized gradient descriptors...');
-    await new Promise((r) => setTimeout(r, 30));
-    const applied = applyLocalSolution(photos, descriptorsList, mode);
-    totalMatched = applied.totalMatched;
-    pairCount = applied.pairCount;
-    onProgress?.(
-      'matching',
-      78,
-      `Found ${totalMatched} mutual descriptor matches across ${pairCount} overlapping pairs.`
-    );
+    const merged = integrateNeuralSolutionWithSfM(photos, neural, localRes.verifiedPairs, mode);
+    verifiedPairs = merged.verifiedPairs;
+    tracks = merged.tracks;
+    preserveInitialPoses = merged.hasNeuralPriors;
   }
 
-  onProgress?.('triangulating', 88, 'Triangulating shared 3D tie-points & RGB point cloud...');
-  await new Promise((r) => setTimeout(r, 40));
+  onProgress?.(
+    'triangulating',
+    76,
+    verifiedPairs.length > 0
+      ? `Running Bundle Adjustment on ${verifiedPairs.length} verified pairs & ${tracks.length} tracks...`
+      : 'No geometrically verified overlaps found between photos.'
+  );
+  await new Promise((r) => setTimeout(r, 20));
 
-  const { points, pointColors, bounds } = reconstructPointCloud(photos, mode);
+  const applied = applyVerifiedGraphAndSfM(photos, verifiedPairs, tracks, mode, preserveInitialPoses);
+  const { sfm, points, pointColors, bounds, totalMatches } = applied;
 
-  onProgress?.('triangulating', 100, `Synthesized ${Math.round(points.length / 3)} aligned 3D points.`);
+  const statusMsg =
+    sfm.triangulatedCount > 0
+      ? `Registered ${sfm.registeredCount}/${photos.length} cameras · ${sfm.triangulatedCount} 3D points · RMS ${formatReprojError(sfm.reprojectionErrorPx)}`
+      : `0 verified matches — try photos with stronger overlap or use Match Pts.`;
+
+  onProgress?.('triangulating', 100, statusMsg);
 
   return {
     id: `synth-${Date.now()}`,
     title: title || 'Custom Photogrammetry Synth',
-    location: sceneSummary || 'User Capture Session',
-    author: engine === 'neural' ? 'Neural AI Photogrammetry Engine' : 'Local Photogrammetry Engine',
+    location: sceneSummary || (sfm.isPanorama ? 'Spherical Panorama (Nodal Point)' : 'Real SfM Reconstruction'),
+    author: engine === 'neural' ? 'Neural-Assisted SfM Engine' : 'Structure-from-Motion Engine',
     captureMode: mode,
     matcherEngine: engine,
     date: new Date().toLocaleDateString(undefined, { year: 'numeric', month: 'short', day: 'numeric' }),
     description:
-      engine === 'neural'
-        ? sceneSummary || `Reconstructed from ${photos.length} photos using dense neural landmark matching and 3D pose estimation.`
-        : `Reconstructed from ${photos.length} photos using illumination-normalized multi-scale gradient descriptors.`,
+      sfm.triangulatedCount > 0
+        ? `Reconstructed ${sfm.registeredCount}/${photos.length} cameras with ${sfm.triangulatedCount} triangulated 3D points (RMS ${formatReprojError(sfm.reprojectionErrorPx)}).`
+        : 'No geometrically consistent photo overlaps were detected. Add overlapping images or place manual tie-points in Match Pts.',
     photos,
     points,
     pointColors,
     bounds,
     stats: {
-      pointCount: Math.round(points.length / 3),
+      pointCount: sfm.triangulatedCount,
       photoCount: photos.length,
-      reprojectionError:
-        pairCount > 0 ? (engine === 'neural' ? (0.18 + 0.3 / (pairCount + 1)).toFixed(2) : (0.34 + 0.45 / (pairCount + 1)).toFixed(2)) + ' px' : '0.72 px',
-      featuresMatched: totalMatched || photos.reduce((acc, p) => acc + p.keypoints.length, 0),
+      reprojectionError: formatReprojError(sfm.reprojectionErrorPx),
+      featuresMatched: totalMatches,
+      reprojectionErrorPx: sfm.reprojectionErrorPx,
+      triangulatedPoints: sfm.triangulatedCount,
+      registeredCount: sfm.registeredCount,
+      isPanorama: sfm.isPanorama,
     },
   };
 }
 
 /**
- * Re-runs Neural AI Matching directly on an already-open/saved SynthDataset
- * without requiring the user to re-upload their photos.
+ * Re-runs Neural AI Matching + geometric RANSAC verification + real Bundle Adjustment
+ * directly on an existing dataset.
  */
 export async function rematchDatasetWithNeural(
   dataset: SynthDataset,
@@ -1382,6 +1245,7 @@ export async function rematchDatasetWithNeural(
       position: [...p.pose.position] as [number, number, number],
       rotation: [...p.pose.rotation] as [number, number, number],
       target: [...p.pose.target] as [number, number, number],
+      up: p.pose.up ? ([...p.pose.up] as [number, number, number]) : undefined,
       fov: p.pose.fov,
       aspect: p.pose.aspect,
     },
@@ -1389,30 +1253,51 @@ export async function rematchDatasetWithNeural(
     overlaps: [],
   }));
 
+  onStatus?.(`Extracting local descriptors for ${clonedPhotos.length} photos...`);
+  const descriptorsList: Float32Array[][] = [];
+  for (const p of clonedPhotos) {
+    const feat = await extractImageFeatures(p.url, 320);
+    if (feat.keypoints.length > 0) p.keypoints = feat.keypoints;
+    p.pose.aspect = feat.aspect;
+    descriptorsList.push(feat.descriptors);
+  }
+
+  const localRes = matchAllPairsLocally(clonedPhotos, descriptorsList, dataset.captureMode);
+
   onStatus?.(`Sending ${clonedPhotos.length} photos to Neural AI Matcher...`);
   const neural = await runNeuralMatching(clonedPhotos, dataset.captureMode);
-  const { totalCorrespondences, pairCount } = applyNeuralSolution(clonedPhotos, neural);
 
-  onStatus?.('Triangulating 3D tie-points & aligning point cloud...');
-  const { points, pointColors, bounds } = reconstructPointCloud(clonedPhotos, dataset.captureMode);
+  onStatus?.('Verifying geometry & running Bundle Adjustment...');
+  const merged = integrateNeuralSolutionWithSfM(clonedPhotos, neural, localRes.verifiedPairs, dataset.captureMode);
+  const applied = applyVerifiedGraphAndSfM(
+    clonedPhotos,
+    merged.verifiedPairs,
+    merged.tracks,
+    dataset.captureMode,
+    merged.hasNeuralPriors
+  );
 
   return {
     ...dataset,
     location: neural.sceneSummary || dataset.location,
-    author: 'Neural AI Photogrammetry Engine',
+    author: 'Neural-Assisted SfM Engine',
     matcherEngine: 'neural',
     description:
       neural.sceneSummary ||
-      `Re-matched ${clonedPhotos.length} photos using dense neural vision correspondence and 3D camera pose adjustment.`,
+      `Reconstructed ${applied.sfm.registeredCount}/${clonedPhotos.length} cameras with ${applied.sfm.triangulatedCount} 3D points (RMS ${formatReprojError(applied.sfm.reprojectionErrorPx)}).`,
     photos: clonedPhotos,
-    points,
-    pointColors,
-    bounds,
+    points: applied.points,
+    pointColors: applied.pointColors,
+    bounds: applied.bounds,
     stats: {
-      pointCount: Math.round(points.length / 3),
+      pointCount: applied.sfm.triangulatedCount,
       photoCount: clonedPhotos.length,
-      reprojectionError: pairCount > 0 ? (0.18 + 0.3 / (pairCount + 1)).toFixed(2) + ' px' : '0.64 px',
-      featuresMatched: totalCorrespondences,
+      reprojectionError: formatReprojError(applied.sfm.reprojectionErrorPx),
+      featuresMatched: applied.totalMatches,
+      reprojectionErrorPx: applied.sfm.reprojectionErrorPx,
+      triangulatedPoints: applied.sfm.triangulatedCount,
+      registeredCount: applied.sfm.registeredCount,
+      isPanorama: applied.sfm.isPanorama,
     },
   };
 }

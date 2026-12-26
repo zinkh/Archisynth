@@ -10,6 +10,7 @@ import {
   ManualTiePoint,
   MatcherEngine,
   OverlapLink,
+  ScenePlane,
   SynthDataset,
   SynthPhoto,
 } from '../types/synth';
@@ -28,6 +29,9 @@ interface StoredPhoto {
   neighbors: string[];
   overlaps?: OverlapLink[];
   description?: string;
+  registered?: boolean;
+  scenePlane?: ScenePlane;
+  triangulatedPts?: Array<{ u: number; v: number; pos: [number, number, number] }>;
   blob: Blob;
 }
 
@@ -49,12 +53,7 @@ interface StoredProject {
     min: [number, number, number];
     max: [number, number, number];
   };
-  stats: {
-    pointCount: number;
-    photoCount: number;
-    reprojectionError: string;
-    featuresMatched: number;
-  };
+  stats: SynthDataset['stats'];
 }
 
 function openDB(): Promise<IDBDatabase> {
@@ -94,6 +93,9 @@ export async function saveProjectToDB(dataset: SynthDataset): Promise<void> {
         neighbors: photo.neighbors,
         overlaps: photo.overlaps,
         description: photo.description,
+        registered: photo.registered,
+        scenePlane: photo.scenePlane,
+        triangulatedPts: photo.triangulatedPts,
         blob,
       };
     })
@@ -164,6 +166,9 @@ export async function loadProjectsFromDB(): Promise<SynthDataset[]> {
           neighbors: p.neighbors,
           overlaps: p.overlaps,
           description: p.description,
+          registered: p.registered,
+          scenePlane: p.scenePlane,
+          triangulatedPts: p.triangulatedPts,
         };
       });
 

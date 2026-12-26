@@ -32,6 +32,46 @@ const _right = new THREE.Vector3();
 const _up = new THREE.Vector3();
 const _panDelta = new THREE.Vector3();
 const _worldUp = new THREE.Vector3(0, 1, 0);
+const _rayTmp = new THREE.Vector3();
+
+function projectUvOntoScenePlane(
+  camPos: THREE.Vector3,
+  fwd: THREE.Vector3,
+  right: THREE.Vector3,
+  up: THREE.Vector3,
+  fovDeg: number,
+  aspect: number,
+  planeNormal: THREE.Vector3,
+  planeD: number,
+  fallbackDepth: number,
+  u: number,
+  v: number,
+  out: THREE.Vector3
+): THREE.Vector3 {
+  const halfTanY = Math.tan(((fovDeg || 50) * Math.PI) / 360);
+  const halfTanX = halfTanY * (aspect || 1.33);
+  const dx = (u - 0.5) * 2 * halfTanX;
+  const dy = (0.5 - v) * 2 * halfTanY;
+
+  _rayTmp
+    .copy(fwd)
+    .addScaledVector(right, dx)
+    .addScaledVector(up, dy)
+    .normalize();
+
+  const denom = planeNormal.dot(_rayTmp);
+  let t: number;
+  if (denom < -0.12) {
+    t = (planeD - planeNormal.dot(camPos)) / denom;
+    if (t < 0.6 || t > 26) {
+      t = fallbackDepth / Math.max(0.35, _rayTmp.dot(fwd));
+    }
+  } else {
+    t = fallbackDepth / Math.max(0.35, _rayTmp.dot(fwd));
+  }
+  t = Math.max(0.6, Math.min(26, t));
+  return out.copy(camPos).addScaledVector(_rayTmp, t);
+}
 
 export const SynthCanvas: React.FC<SynthCanvasProps> = ({
   dataset,
@@ -85,7 +125,7 @@ export const SynthCanvas: React.FC<SynthCanvasProps> = ({
     Array<{
       quadMesh: THREE.Mesh;
       quadGeo: THREE.PlaneGeometry;
-      baseLocalPos: Float32Array;
+      baseWorldPos: Float32Array;
       borderLine: THREE.Line;
       quadMat: THREE.MeshBasicMaterial;
       borderMat: THREE.LineBasicMaterial;
@@ -93,12 +133,15 @@ export const SynthCanvas: React.FC<SynthCanvasProps> = ({
       camMarkerMat: THREE.MeshBasicMaterial;
       camMarkerMesh: THREE.Mesh;
       planeCenter: THREE.Vector3;
+      planeNormal: THREE.Vector3;
+      planeD: number;
+      medianDepth: number;
       right: THREE.Vector3;
       up: THREE.Vector3;
       fwd: THREE.Vector3;
       camPos: THREE.Vector3;
-      planeWidth: number;
-      planeHeight: number;
+      fovDeg: number;
+      aspect: number;
     }>
   >([]);
 
@@ -147,6 +190,7 @@ export const SynthCanvas: React.FC<SynthCanvasProps> = ({
   const targetCamPos = useRef<THREE.Vector3>(new THREE.Vector3());
   const targetLookAt = useRef<THREE.Vector3>(new THREE.Vector3());
   const currentLookAt = useRef<THREE.Vector3>(new THREE.Vector3());
+  const targetCamUp = useRef<THREE.Vector3>(new THREE.Vector3(0, 1, 0));
   const isNavigating = useRef<boolean>(false);
   const isUserDragging = useRef<boolean>(false);
   const dragModeRef = useRef<NavigationTool>('orbit');
@@ -179,6 +223,11 @@ export const SynthCanvas: React.FC<SynthCanvasProps> = ({
     if (photo) {
       targetCamPos.current.set(photo.pose.position[0], photo.pose.position[1], photo.pose.position[2]);
       targetLookAt.current.set(photo.pose.target[0], photo.pose.target[1], photo.pose.target[2]);
+      if (photo.pose.up) {
+        targetCamUp.current.set(photo.pose.up[0], photo.pose.up[1], photo.pose.up[2]).normalize();
+      } else {
+        targetCamUp.current.set(0, 1, 0);
+      }
       isNavigating.current = true;
     }
 
@@ -241,14 +290,18 @@ export const SynthCanvas: React.FC<SynthCanvasProps> = ({
         if (activeVis && nbrVis && ov?.correspondences && ov.correspondences.length > 0) {
           const tiePoints: THREE.Vector3[] = [];
           ov.correspondences.slice(0, 6).forEach((c) => {
-            const pA = new THREE.Vector3()
-              .copy(activeVis.planeCenter)
-              .addScaledVector(activeVis.right, (c.ax - 0.5) * activeVis.planeWidth)
-              .addScaledVector(activeVis.up, (0.5 - c.ay) * activeVis.planeHeight);
-            const pB = new THREE.Vector3()
-              .copy(nbrVis.planeCenter)
-              .addScaledVector(nbrVis.right, (c.bx - 0.5) * nbrVis.planeWidth)
-              .addScaledVector(nbrVis.up, (0.5 - c.by) * nbrVis.planeHeight);
+            const pA = projectUvOntoScenePlane(
+              activeVis.camPos, activeVis.fwd, activeVis.right, activeVis.up,
+              activeVis.fovDeg, activeVis.aspect,
+              activeVis.planeNormal, activeVis.planeD, activeVis.medianDepth,
+              c.ax, c.ay, new THREE.Vector3()
+            );
+            const pB = projectUvOntoScenePlane(
+              nbrVis.camPos, nbrVis.fwd, nbrVis.right, nbrVis.up,
+              nbrVis.fovDeg, nbrVis.aspect,
+              nbrVis.planeNormal, nbrVis.planeD, nbrVis.medianDepth,
+              c.bx, c.by, new THREE.Vector3()
+            );
             tiePoints.push(pA, pB);
           });
           const tieGeo = new THREE.BufferGeometry().setFromPoints(tiePoints);
@@ -318,6 +371,12 @@ export const SynthCanvas: React.FC<SynthCanvasProps> = ({
     if (initialPhoto) {
       camera.position.set(initialPhoto.pose.position[0], initialPhoto.pose.position[1], initialPhoto.pose.position[2]);
       currentLookAt.current.set(initialPhoto.pose.target[0], initialPhoto.pose.target[1], initialPhoto.pose.target[2]);
+      if (initialPhoto.pose.up) {
+        camera.up.set(initialPhoto.pose.up[0], initialPhoto.pose.up[1], initialPhoto.pose.up[2]).normalize();
+      } else {
+        camera.up.set(0, 1, 0);
+      }
+      targetCamUp.current.copy(camera.up);
       camera.lookAt(currentLookAt.current);
       targetCamPos.current.copy(camera.position);
       targetLookAt.current.copy(currentLookAt.current);
@@ -409,35 +468,95 @@ export const SynthCanvas: React.FC<SynthCanvasProps> = ({
 
     dataset.photos.forEach((photo, idx) => {
       const { position, target, fov, aspect: photoAspect } = photo.pose;
+      const fovDeg = fov || 50;
+      const aspectRatio = photoAspect || 1.33;
       const camPos = new THREE.Vector3(...position);
       const lookTarget = new THREE.Vector3(...target);
 
-      // Compact viewing plate distance so overlapping cameras sit cleanly without slicing through the core scene
-      const planeDistance = 1.25;
-      const fovRad = (fov * Math.PI) / 180;
-      const planeHeight = 2 * Math.tan(fovRad / 2) * planeDistance;
-      const planeWidth = planeHeight * (photoAspect || 1.33);
-
-      // Right-handed camera basis matching Three.js projection and reconstructPointCloud
+      // Right-handed camera basis respecting optional pose.up (preserves true SO(3) camera roll!)
       const fwd = new THREE.Vector3().subVectors(lookTarget, camPos).normalize();
-      const right = new THREE.Vector3().crossVectors(fwd, _worldUp).normalize();
+      const upHint = photo.pose.up
+        ? new THREE.Vector3(...photo.pose.up).normalize()
+        : _worldUp;
+      const right = new THREE.Vector3().crossVectors(fwd, upHint);
+      if (right.lengthSq() < 1e-4) right.crossVectors(fwd, new THREE.Vector3(0, 0, 1));
+      right.normalize();
       const up = new THREE.Vector3().crossVectors(right, fwd).normalize();
 
-      const planeCenter = new THREE.Vector3().copy(camPos).addScaledVector(fwd, planeDistance);
+      // Determine the REAL 3D scene plane for this photo (fitted from triangulated 3D points — NOT a fixed 1.25m plate!)
+      let planeNormal = new THREE.Vector3(-fwd.x, -fwd.y, -fwd.z);
+      let medianDepth = dataset.captureMode === 'panorama' ? 6.5 : Math.max(3.5, Math.min(10.0, camPos.distanceTo(lookTarget)));
+      let planeD = planeNormal.dot(camPos.clone().addScaledVector(fwd, medianDepth));
 
-      // 4 corners of the photo plane in world space
-      const halfW = planeWidth / 2;
-      const halfH = planeHeight / 2;
-      const cTL = new THREE.Vector3().copy(planeCenter).addScaledVector(right, -halfW).addScaledVector(up, halfH);
-      const cTR = new THREE.Vector3().copy(planeCenter).addScaledVector(right, halfW).addScaledVector(up, halfH);
-      const cBR = new THREE.Vector3().copy(planeCenter).addScaledVector(right, halfW).addScaledVector(up, -halfH);
-      const cBL = new THREE.Vector3().copy(planeCenter).addScaledVector(right, -halfW).addScaledVector(up, -halfH);
+      if (photo.scenePlane) {
+        planeNormal.set(...photo.scenePlane.normal).normalize();
+        planeD = photo.scenePlane.d;
+        medianDepth = Math.max(0.8, Math.min(24, photo.scenePlane.medianDepth));
+      } else if (dataset.points.length >= 9 && dataset.captureMode !== 'panorama') {
+        // Estimate median forward depth from visible reconstructed 3D points in camera frustum cone
+        const ptCount = Math.floor(dataset.points.length / 3);
+        const step = Math.max(1, Math.floor(ptCount / 220));
+        const depths: number[] = [];
+        for (let p = 0; p < ptCount; p += step) {
+          const vx = dataset.points[p * 3] - camPos.x;
+          const vy = dataset.points[p * 3 + 1] - camPos.y;
+          const vz = dataset.points[p * 3 + 2] - camPos.z;
+          const d = vx * fwd.x + vy * fwd.y + vz * fwd.z;
+          if (d < 0.8 || d > 30) continue;
+          const len = Math.hypot(vx, vy, vz) || 1;
+          if (d / len > 0.72) depths.push(d);
+        }
+        if (depths.length >= 3) {
+          depths.sort((a, b) => a - b);
+          medianDepth = depths[Math.floor(depths.length / 2)];
+          planeD = planeNormal.dot(camPos.clone().addScaledVector(fwd, medianDepth));
+        }
+      }
 
-      // Create Subdivided 12x12 Photo Quad Mesh for steep dynamic Photosynth perspective warping
-      const quadGeo = new THREE.PlaneGeometry(planeWidth, planeHeight, 12, 12);
-      const baseLocalPos = new Float32Array(
-        (quadGeo.attributes.position as THREE.BufferAttribute).array as Float32Array
+      const planeCenter = projectUvOntoScenePlane(
+        camPos, fwd, right, up, fovDeg, aspectRatio,
+        planeNormal, planeD, medianDepth,
+        0.5, 0.5, new THREE.Vector3()
       );
+
+      // Build subdivided 12x12 photo mesh DIRECTLY in world space onto the fitted 3D scene plane!
+      const segX = 12;
+      const segY = 12;
+      const cols = segX + 1;
+      const quadGeo = new THREE.PlaneGeometry(1, 1, segX, segY);
+      const posAttr = quadGeo.attributes.position as THREE.BufferAttribute;
+      const posArr = posAttr.array as Float32Array;
+      const ptTmp = new THREE.Vector3();
+
+      for (let r = 0; r <= segY; r++) {
+        const v = r / segY; // 0 top .. 1 bottom
+        for (let c = 0; c <= segX; c++) {
+          const u = c / segX; // 0 left .. 1 right
+          projectUvOntoScenePlane(
+            camPos, fwd, right, up, fovDeg, aspectRatio,
+            planeNormal, planeD, medianDepth,
+            u, v, ptTmp
+          );
+          const i3 = (r * cols + c) * 3;
+          posArr[i3] = ptTmp.x;
+          posArr[i3 + 1] = ptTmp.y;
+          posArr[i3 + 2] = ptTmp.z;
+        }
+      }
+      posAttr.needsUpdate = true;
+      quadGeo.computeBoundingSphere();
+      quadGeo.computeBoundingBox();
+      const baseWorldPos = new Float32Array(posArr);
+
+      const getCorner = (r: number, c: number) => {
+        const i3 = (r * cols + c) * 3;
+        return new THREE.Vector3(baseWorldPos[i3], baseWorldPos[i3 + 1], baseWorldPos[i3 + 2]);
+      };
+      const cTL = getCorner(0, 0);
+      const cTR = getCorner(0, segX);
+      const cBR = getCorner(segY, segX);
+      const cBL = getCorner(segY, 0);
+
       let texture = textureCache.current.get(photo.url);
       if (!texture) {
         texture = loader.load(photo.url, () => {
@@ -458,19 +577,19 @@ export const SynthCanvas: React.FC<SynthCanvasProps> = ({
       });
 
       const quadMesh = new THREE.Mesh(quadGeo, quadMat);
-      quadMesh.position.copy(planeCenter);
-      quadMesh.lookAt(camPos);
+      // Mesh vertices are already in world coordinates -> identity transform!
+      quadMesh.position.set(0, 0, 0);
       quadMesh.userData = { photoIndex: idx, type: 'photo' };
       photoGroup.add(quadMesh);
       interactiveMeshes.current.set(quadMesh, idx);
 
-      // Crisp border line tracing full 12-segment perimeter of the photo plane (bends dynamically when mesh warps!)
-      const segsPerEdge = 12;
+      // Crisp border line tracing full 12-segment perimeter of the projected 3D scene plane
       const borderPts: THREE.Vector3[] = [];
-      for (let i = 0; i < segsPerEdge; i++) borderPts.push(new THREE.Vector3().lerpVectors(cTL, cTR, i / segsPerEdge));
-      for (let i = 0; i < segsPerEdge; i++) borderPts.push(new THREE.Vector3().lerpVectors(cTR, cBR, i / segsPerEdge));
-      for (let i = 0; i < segsPerEdge; i++) borderPts.push(new THREE.Vector3().lerpVectors(cBR, cBL, i / segsPerEdge));
-      for (let i = 0; i < segsPerEdge; i++) borderPts.push(new THREE.Vector3().lerpVectors(cBL, cTL, i / segsPerEdge));
+      const pushV = (r: number, c: number) => borderPts.push(getCorner(r, c));
+      for (let c = 0; c < segX; c++) pushV(0, c);
+      for (let r = 0; r < segY; r++) pushV(r, segX);
+      for (let c = segX; c > 0; c--) pushV(segY, c);
+      for (let r = segY; r > 0; r--) pushV(r, 0);
       borderPts.push(cTL.clone());
       const borderGeo = new THREE.BufferGeometry().setFromPoints(borderPts);
       const borderMat = new THREE.LineBasicMaterial({
@@ -481,7 +600,7 @@ export const SynthCanvas: React.FC<SynthCanvasProps> = ({
       const borderLine = new THREE.Line(borderGeo, borderMat);
       photoGroup.add(borderLine);
 
-      // Wireframe Frustum Pyramid lines (from eye position to 4 corners)
+      // Wireframe Frustum Pyramid lines (from camera center C straight to the 4 real scene-plane corners!)
       const frustumGeo = new THREE.BufferGeometry().setFromPoints([
         camPos, cTL,
         camPos, cTR,
@@ -491,12 +610,12 @@ export const SynthCanvas: React.FC<SynthCanvasProps> = ({
       const frustumMat = new THREE.LineBasicMaterial({
         color: isActive ? 0xf59e0b : isNeighbor ? 0x38bdf8 : 0x475569,
         transparent: true,
-        opacity: isActive ? 0.85 : isNeighbor ? 0.45 : 0.16,
+        opacity: isActive ? 0.8 : isNeighbor ? 0.35 : 0.12,
       });
       photoGroup.add(new THREE.LineSegments(frustumGeo, frustumMat));
 
       // Compact sleek Camera station marker sphere (hidden on active camera)
-      const camMarkerGeo = new THREE.SphereGeometry(0.042, 10, 10);
+      const camMarkerGeo = new THREE.SphereGeometry(0.048, 10, 10);
       const camMarkerMat = new THREE.MeshBasicMaterial({
         color: isActive ? 0xf59e0b : isNeighbor ? 0x22d3ee : 0x64748b,
         transparent: true,
@@ -512,20 +631,23 @@ export const SynthCanvas: React.FC<SynthCanvasProps> = ({
       photoVisualsRef.current.push({
         quadMesh,
         quadGeo,
-        baseLocalPos,
+        baseWorldPos,
         borderLine,
         quadMat,
         borderMat,
         frustumMat,
         camMarkerMat,
         camMarkerMesh: camMarker,
-        planeCenter: planeCenter.clone(),
-        right: right.clone(),
-        up: up.clone(),
-        fwd: fwd.clone(),
-        camPos: camPos.clone(),
-        planeWidth,
-        planeHeight,
+        planeCenter,
+        planeNormal,
+        planeD,
+        medianDepth,
+        right,
+        up,
+        fwd,
+        camPos,
+        fovDeg,
+        aspect: aspectRatio,
       });
     });
 
@@ -556,14 +678,18 @@ export const SynthCanvas: React.FC<SynthCanvasProps> = ({
         if (initialActiveVis && nbrVis && ov?.correspondences && ov.correspondences.length > 0) {
           const tiePoints: THREE.Vector3[] = [];
           ov.correspondences.slice(0, 6).forEach((c) => {
-            const pA = new THREE.Vector3()
-              .copy(initialActiveVis.planeCenter)
-              .addScaledVector(initialActiveVis.right, (c.ax - 0.5) * initialActiveVis.planeWidth)
-              .addScaledVector(initialActiveVis.up, (0.5 - c.ay) * initialActiveVis.planeHeight);
-            const pB = new THREE.Vector3()
-              .copy(nbrVis.planeCenter)
-              .addScaledVector(nbrVis.right, (c.bx - 0.5) * nbrVis.planeWidth)
-              .addScaledVector(nbrVis.up, (0.5 - c.by) * nbrVis.planeHeight);
+            const pA = projectUvOntoScenePlane(
+              initialActiveVis.camPos, initialActiveVis.fwd, initialActiveVis.right, initialActiveVis.up,
+              initialActiveVis.fovDeg, initialActiveVis.aspect,
+              initialActiveVis.planeNormal, initialActiveVis.planeD, initialActiveVis.medianDepth,
+              c.ax, c.ay, new THREE.Vector3()
+            );
+            const pB = projectUvOntoScenePlane(
+              nbrVis.camPos, nbrVis.fwd, nbrVis.right, nbrVis.up,
+              nbrVis.fovDeg, nbrVis.aspect,
+              nbrVis.planeNormal, nbrVis.planeD, nbrVis.medianDepth,
+              c.bx, c.by, new THREE.Vector3()
+            );
             tiePoints.push(pA, pB);
           });
           const tieGeo = new THREE.BufferGeometry().setFromPoints(tiePoints);
@@ -658,10 +784,12 @@ export const SynthCanvas: React.FC<SynthCanvasProps> = ({
           if (pIdx === undefined) return;
           const vis = photoVisualsRef.current[pIdx];
           if (!vis) return;
-          const pinPos = new THREE.Vector3()
-            .copy(vis.planeCenter)
-            .addScaledVector(vis.right, (obs.x - 0.5) * vis.planeWidth)
-            .addScaledVector(vis.up, (0.5 - obs.y) * vis.planeHeight);
+          const pinPos = projectUvOntoScenePlane(
+            vis.camPos, vis.fwd, vis.right, vis.up,
+            vis.fovDeg, vis.aspect,
+            vis.planeNormal, vis.planeD, vis.medianDepth,
+            obs.x, obs.y, new THREE.Vector3()
+          );
           rayPoints.push(pinPos, ptVec);
         });
         if (rayPoints.length > 0) {
@@ -683,141 +811,61 @@ export const SynthCanvas: React.FC<SynthCanvasProps> = ({
     grid.position.y = -0.01;
     scene.add(grid);
 
-    // 6c. Dynamic Photosynth Deformation Engine:
-    // Applies steep elastic IDW/RBF perspective warping toward triangulated manual tie-points
-    // and projective corner morphing during transitions between viewpoints.
-    const triListForWarp =
-      dataset.tiePoints && dataset.tiePoints.length > 0
-        ? triangulateManualTiePoints(dataset.photos, dataset.tiePoints)
-        : [];
-    const _invQuat = new THREE.Quaternion();
-    const _disp = new THREE.Vector3();
-    const _worldCorner = new THREE.Vector3();
-
-    // Build per-photo local warp anchors from manual tie-points (priority) and automatic matched overlaps
-    interface WarpAnchor {
+    // 6c. Ray-Aligned Scene Relief & Dynamic Photosynth Transition Engine:
+    // Every photo already sits on its real fitted 3D scene plane (warp = 0% is exact planar homography).
+    // When warp > 0%, vertices slide along their exact camera rays toward local triangulated 3D depth
+    // so perspective remains mathematically exact from the camera center while showing 3D wall relief!
+    interface DepthAnchor {
       u: number;
       v: number;
-      dx: number;
-      dy: number;
-      dz: number;
+      /** Signed ratio delta: (trueRayDist - planeRayDist) / planeRayDist */
+      relDepth: number;
       weight: number;
     }
-    const perPhotoAnchors: WarpAnchor[][] = dataset.photos.map(() => []);
-
+    const perPhotoDepthAnchors: DepthAnchor[][] = dataset.photos.map(() => []);
     const photoIdxByIdWarp = new Map<string, number>();
     dataset.photos.forEach((p) => photoIdxByIdWarp.set(p.id, p.index));
 
-    const _rayDirA = new THREE.Vector3();
-    const _rayDirB = new THREE.Vector3();
-    const _rayW0 = new THREE.Vector3();
-    const _ptA = new THREE.Vector3();
-    const _ptB = new THREE.Vector3();
-    const _midPt = new THREE.Vector3();
-    const _restW = new THREE.Vector3();
-    const _toLm = new THREE.Vector3();
-    const _ideal = new THREE.Vector3();
-    const _deltaW = new THREE.Vector3();
+    const _planeHit = new THREE.Vector3();
+    const _toPt = new THREE.Vector3();
+    const _ptWorld = new THREE.Vector3();
 
-    const addWarpAnchor = (
-      pIdx: number,
-      u: number,
-      v: number,
-      target3D: THREE.Vector3,
-      maxPull: number,
-      weight: number,
-    ) => {
+    const addDepthAnchor = (pIdx: number, u: number, v: number, pos3D: THREE.Vector3, weight: number) => {
       const vis = photoVisualsRef.current[pIdx];
       if (!vis) return;
-
-      _restW
-        .copy(vis.planeCenter)
-        .addScaledVector(vis.right, (u - 0.5) * vis.planeWidth)
-        .addScaledVector(vis.up, (0.5 - v) * vis.planeHeight);
-
-      _toLm.subVectors(target3D, vis.camPos);
-      const depthProj = _toLm.dot(vis.fwd);
-      if (depthProj <= 0.35) return;
-
-      const planeDist = 1.25;
-      _ideal.copy(vis.camPos).addScaledVector(_toLm, planeDist / depthProj);
-
-      _deltaW.subVectors(_ideal, _restW);
-      if (_deltaW.length() > maxPull) _deltaW.setLength(maxPull);
-
-      _invQuat.copy(vis.quadMesh.quaternion).invert();
-      _deltaW.applyQuaternion(_invQuat);
-
-      const relief = Math.max(-0.22, Math.min(0.22, (depthProj - 5.2) * -0.04));
-
-      perPhotoAnchors[pIdx].push({
-        u,
-        v,
-        dx: _deltaW.x,
-        dy: _deltaW.y,
-        dz: _deltaW.z + relief,
-        weight,
-      });
+      projectUvOntoScenePlane(
+        vis.camPos, vis.fwd, vis.right, vis.up,
+        vis.fovDeg, vis.aspect,
+        vis.planeNormal, vis.planeD, vis.medianDepth,
+        u, v, _planeHit
+      );
+      const planeDist = _planeHit.distanceTo(vis.camPos);
+      if (planeDist < 0.4) return;
+      _toPt.subVectors(pos3D, vis.camPos);
+      if (_toPt.dot(vis.fwd) <= 0.35) return;
+      const trueDist = _toPt.length();
+      const relDepth = Math.max(-0.42, Math.min(0.45, (trueDist - planeDist) / planeDist));
+      perPhotoDepthAnchors[pIdx].push({ u, v, relDepth, weight });
     };
 
-    // 1. Priority anchors from numbered manual tie-points
-    triListForWarp.forEach(({ tiePoint, position }) => {
-      const target3D = new THREE.Vector3(...position);
-      tiePoint.observations.forEach((obs) => {
-        const pIdx = photoIdxByIdWarp.get(obs.photoId);
-        if (pIdx === undefined) return;
-        addWarpAnchor(pIdx, obs.x, obs.y, target3D, 0.72, 1.0);
-      });
-    });
-
-    // 2. Complementary anchors from automatic overlap correspondences (so photos warp steeply out of the box)
-    dataset.photos.forEach((photo) => {
-      const visA = photoVisualsRef.current[photo.index];
-      if (!visA || !photo.overlaps) return;
-      const hasManual = perPhotoAnchors[photo.index].length >= 3;
-      const corrWeight = hasManual ? 0.32 : 0.75;
-      const maxPull = hasManual ? 0.35 : 0.52;
-
-      photo.overlaps.slice(0, 3).forEach((ov) => {
-        const nbrIdx = photoIdxByIdWarp.get(ov.neighborId);
-        if (nbrIdx === undefined || nbrIdx <= photo.index) return;
-        const visB = photoVisualsRef.current[nbrIdx];
-        if (!visB || !ov.correspondences || ov.correspondences.length === 0) return;
-
-        ov.correspondences.slice(0, 5).forEach((c) => {
-          // Ray through photo A correspondence pixel (ax, ay)
-          _ptA
-            .copy(visA.planeCenter)
-            .addScaledVector(visA.right, (c.ax - 0.5) * visA.planeWidth)
-            .addScaledVector(visA.up, (0.5 - c.ay) * visA.planeHeight);
-          _rayDirA.subVectors(_ptA, visA.camPos).normalize();
-
-          // Ray through photo B correspondence pixel (bx, by)
-          _ptB
-            .copy(visB.planeCenter)
-            .addScaledVector(visB.right, (c.bx - 0.5) * visB.planeWidth)
-            .addScaledVector(visB.up, (0.5 - c.by) * visB.planeHeight);
-          _rayDirB.subVectors(_ptB, visB.camPos).normalize();
-
-          // Closest approach between the two 3D rays
-          _rayW0.subVectors(visA.camPos, visB.camPos);
-          const b = _rayDirA.dot(_rayDirB);
-          const denom = 1 - b * b;
-          if (denom < 0.04) return;
-          const d = _rayDirA.dot(_rayW0);
-          const e = _rayDirB.dot(_rayW0);
-          const tA = (b * e - d) / denom;
-          const tB = (e - b * d) / denom;
-          if (tA < 0.6 || tA > 24 || tB < 0.6 || tB > 24) return;
-
-          _ptA.copy(visA.camPos).addScaledVector(_rayDirA, tA);
-          _ptB.copy(visB.camPos).addScaledVector(_rayDirB, tB);
-          if (_ptA.distanceTo(_ptB) > 4.5) return;
-
-          _midPt.addVectors(_ptA, _ptB).multiplyScalar(0.5);
-          addWarpAnchor(photo.index, c.ax, c.ay, _midPt, maxPull, corrWeight);
-          addWarpAnchor(nbrIdx, c.bx, c.by, _midPt, maxPull, corrWeight);
+    // Priority depth anchors from triangulated manual tie-points
+    if (dataset.tiePoints && dataset.tiePoints.length > 0) {
+      const triListForWarp = triangulateManualTiePoints(dataset.photos, dataset.tiePoints);
+      triListForWarp.forEach(({ tiePoint, position }) => {
+        _ptWorld.set(...position);
+        tiePoint.observations.forEach((obs) => {
+          const pIdx = photoIdxByIdWarp.get(obs.photoId);
+          if (pIdx !== undefined) addDepthAnchor(pIdx, obs.x, obs.y, _ptWorld, 1.0);
         });
+      });
+    }
+
+    // Depth anchors from genuinely triangulated SfM points attached to each photo
+    dataset.photos.forEach((photo) => {
+      if (!photo.triangulatedPts) return;
+      photo.triangulatedPts.slice(0, 48).forEach((tp) => {
+        _ptWorld.set(...tp.pos);
+        addDepthAnchor(photo.index, tp.u, tp.v, _ptWorld, 0.75);
       });
     });
 
@@ -826,115 +874,82 @@ export const SynthCanvas: React.FC<SynthCanvasProps> = ({
       const morphT = morphProgressRef.current;
       const activeIdx = activePhotoIndexRef.current;
       const prevIdx = prevPhotoIndexRef.current;
-      const activeVis = photoVisualsRef.current[activeIdx];
-      const prevVis = photoVisualsRef.current[prevIdx];
       const activePhoto = dataset.photos[activeIdx];
-
-      // Check matched shift between prevPhoto and activePhoto for classic Photosynth flight morphing
-      const transitionShift =
-        activePhoto && prevIdx !== activeIdx
-          ? activePhoto.overlaps?.find((o) => o.neighborId === dataset.photos[prevIdx]?.id)
-          : undefined;
-
-      // Smooth bell curve (peaks mid-flight, 0 at start/end for active landing)
       const morphBell = morphT < 1 ? Math.sin(morphT * Math.PI) : 0;
 
       photoVisualsRef.current.forEach((vis, idx) => {
         const posAttr = vis.quadGeo.attributes.position as THREE.BufferAttribute;
         const arr = posAttr.array as Float32Array;
-        const base = vis.baseLocalPos;
-        const anchors = perPhotoAnchors[idx];
+        const base = vis.baseWorldPos;
+        const anchors = perPhotoDepthAnchors[idx];
         const segX = 12;
         const segY = 12;
         const cols = segX + 1;
-
         const isTransitionPair = morphT < 1 && (idx === activeIdx || idx === prevIdx);
-        const dirSign = idx === prevIdx ? 1 : -1;
 
-        // Subtle projective skew from neighbor shift during flight morph
-        const skewX = isTransitionPair && transitionShift ? transitionShift.shiftX * 0.55 * dirSign * morphBell * strength : 0;
-        const skewY = isTransitionPair && transitionShift ? -transitionShift.shiftY * 0.45 * dirSign * morphBell * strength : 0;
-        const tiltZ = isTransitionPair ? 0.34 * morphBell * strength * (idx === prevIdx ? 1 : -0.6) : 0;
-
-        // Keep active resting photo slightly flatter after landing unless user dials Warp > 1.0
-        const restScale = idx === activeIdx ? Math.min(1, morphT * 0.85 + 0.15) : 1.0;
-        const effectiveStrength = strength * (idx === activeIdx ? Math.max(0.35, 1.0 - (1 - restScale) * 0.4) : 1.0);
+        // At warpStrength == 0, every vertex stays strictly on its exact 3D scene plane!
+        const reliefGain = Math.min(1.0, strength);
 
         for (let r = 0; r <= segY; r++) {
-          const v = r / segY; // 0 top .. 1 bottom
-          const ny = (0.5 - v) * 2; // +1 top .. -1 bottom
+          const v = r / segY;
+          const ny = (0.5 - v) * 2;
           for (let c = 0; c <= segX; c++) {
-            const u = c / segX; // 0 left .. 1 right
-            const nx = (u - 0.5) * 2; // -1 left .. +1 right
-            const vIdx = (r * cols + c) * 3;
+            const u = c / segX;
+            const nx = (u - 0.5) * 2;
+            const i3 = (r * cols + c) * 3;
 
-            let px = base[vIdx];
-            let py = base[vIdx + 1];
-            let pz = base[vIdx + 2];
+            const bx = base[i3];
+            const by = base[i3 + 1];
+            const bz = base[i3 + 2];
 
-            // 1. Elastic IDW tie-point deformation
-            if (anchors.length > 0 && effectiveStrength > 0.001) {
+            // Exact ray-preserving depth scaling (keeps pixels 100% aligned from camera center!)
+            let rayScale = 1.0;
+
+            if (anchors.length > 0 && reliefGain > 0.001) {
               let sumW = 0;
-              let sumX = 0, sumY = 0, sumZ = 0;
+              let sumRel = 0;
               for (let k = 0; k < anchors.length; k++) {
                 const a = anchors[k];
                 const du = u - a.u;
                 const dv = v - a.v;
-                const w = a.weight / (du * du + dv * dv + 0.045);
+                const w = a.weight / (du * du + dv * dv + 0.05);
                 sumW += w;
-                sumX += a.dx * w;
-                sumY += a.dy * w;
-                sumZ += a.dz * w;
+                sumRel += a.relDepth * w;
               }
               if (sumW > 0) {
-                px += (sumX / sumW) * effectiveStrength;
-                py += (sumY / sumW) * effectiveStrength;
-                pz += (sumZ / sumW) * effectiveStrength;
+                rayScale += (sumRel / sumW) * reliefGain * 0.65;
               }
             }
 
-            // 2. Dynamic projective Photosynth flight morphing
+            // Subtle mid-flight breathing along the camera ray during viewpoint transitions
             if (isTransitionPair && strength > 0.001) {
-              const perspectiveTaper = 1 + nx * skewX * 0.35;
-              px += ny * skewX * 0.25 + nx * morphBell * 0.14 * strength * dirSign;
-              py = py * perspectiveTaper + nx * skewY * 0.22;
-              pz += (nx * skewX * 0.55 + ny * skewY * 0.45) - (nx * nx + ny * ny) * 0.08 * tiltZ;
+              const radial = Math.min(1, nx * nx + ny * ny);
+              rayScale += morphBell * (idx === prevIdx ? 0.06 : -0.04) * strength * (1 - radial * 0.4);
             }
 
-            // Extra subtle projective pull when viewing neighbors relative to the active camera plane
-            if (activeVis && prevVis && idx === prevIdx && morphT < 1 && strength > 0.001) {
-              _disp.copy(activeVis.planeCenter).sub(prevVis.planeCenter).multiplyScalar(morphBell * 0.12 * strength);
-              _invQuat.copy(vis.quadMesh.quaternion).invert();
-              _disp.applyQuaternion(_invQuat);
-              px += _disp.x * (0.5 + Math.abs(nx) * 0.5);
-              py += _disp.y * (0.5 + Math.abs(ny) * 0.5);
-            }
-
-            arr[vIdx] = px;
-            arr[vIdx + 1] = py;
-            arr[vIdx + 2] = pz;
+            rayScale = Math.max(0.55, Math.min(1.6, rayScale));
+            arr[i3] = vis.camPos.x + (bx - vis.camPos.x) * rayScale;
+            arr[i3 + 1] = vis.camPos.y + (by - vis.camPos.y) * rayScale;
+            arr[i3 + 2] = vis.camPos.z + (bz - vis.camPos.z) * rayScale;
           }
         }
 
         posAttr.needsUpdate = true;
 
-        // Keep glowing border frame locked to all 49 warped perimeter vertices of the 12x12 photo mesh
+        // Border line directly mirrors the 49 world-space perimeter vertices (zero drift!)
         const borderAttr = vis.borderLine.geometry.attributes.position as THREE.BufferAttribute;
-        vis.quadMesh.updateMatrixWorld();
         let bi = 0;
         const setBorderPt = (vertexIndex: number) => {
           const i3 = vertexIndex * 3;
-          _worldCorner.set(arr[i3], arr[i3 + 1], arr[i3 + 2]).applyMatrix4(vis.quadMesh.matrixWorld);
-          borderAttr.setXYZ(bi++, _worldCorner.x, _worldCorner.y, _worldCorner.z);
+          borderAttr.setXYZ(bi++, arr[i3], arr[i3 + 1], arr[i3 + 2]);
         };
-        for (let c = 0; c < segX; c++) setBorderPt(c);                           // top edge (TL -> TR)
-        for (let r = 0; r < segY; r++) setBorderPt(r * cols + segX);             // right edge (TR -> BR)
-        for (let c = segX; c > 0; c--) setBorderPt(segY * cols + c);             // bottom edge (BR -> BL)
-        for (let r = segY; r > 0; r--) setBorderPt(r * cols);                    // left edge (BL -> TL)
-        setBorderPt(0);                                                          // close loop at TL
+        for (let c = 0; c < segX; c++) setBorderPt(c);
+        for (let r = 0; r < segY; r++) setBorderPt(r * cols + segX);
+        for (let c = segX; c > 0; c--) setBorderPt(segY * cols + c);
+        for (let r = segY; r > 0; r--) setBorderPt(r * cols);
+        setBorderPt(0);
         borderAttr.needsUpdate = true;
 
-        // Also update subtle perspective cross-fade opacity during flight morph
         if (idx === prevIdx && activeIdx !== prevIdx) {
           if (morphT < 1) {
             vis.quadMat.opacity = THREE.MathUtils.lerp(0.92, 0.52, morphT);
@@ -1011,6 +1026,11 @@ export const SynthCanvas: React.FC<SynthCanvasProps> = ({
           currentLookAt.current.y = THREE.MathUtils.damp(currentLookAt.current.y, targetLookAt.current.y, speed, delta);
           currentLookAt.current.z = THREE.MathUtils.damp(currentLookAt.current.z, targetLookAt.current.z, speed, delta);
 
+          camera.up.x = THREE.MathUtils.damp(camera.up.x, targetCamUp.current.x, speed, delta);
+          camera.up.y = THREE.MathUtils.damp(camera.up.y, targetCamUp.current.y, speed, delta);
+          camera.up.z = THREE.MathUtils.damp(camera.up.z, targetCamUp.current.z, speed, delta);
+          camera.up.normalize();
+
           camera.lookAt(currentLookAt.current);
 
           const dist = camera.position.distanceTo(targetCamPos.current);
@@ -1018,6 +1038,7 @@ export const SynthCanvas: React.FC<SynthCanvasProps> = ({
           if (dist < 0.03 && lookDist < 0.03) {
             camera.position.copy(targetCamPos.current);
             currentLookAt.current.copy(targetLookAt.current);
+            camera.up.copy(targetCamUp.current);
             camera.lookAt(currentLookAt.current);
             isNavigating.current = false;
           } else {

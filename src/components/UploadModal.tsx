@@ -40,7 +40,7 @@ export const UploadModal: React.FC<UploadModalProps> = ({
   const [selectedFiles, setSelectedFiles] = useState<File[]>([]);
   const [synthTitle, setSynthTitle] = useState<string>('My Custom Photogrammetry Synth');
   const [captureMode, setCaptureMode] = useState<CaptureMode>('wall');
-  const [matcherEngine, setMatcherEngine] = useState<MatcherEngine>('neural');
+  const [matcherEngine, setMatcherEngine] = useState<MatcherEngine>('local');
   const [autoSave, setAutoSave] = useState<boolean>(true);
   const [isProcessing, setIsProcessing] = useState<boolean>(false);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
@@ -348,13 +348,10 @@ export const UploadModal: React.FC<UploadModalProps> = ({
                 <Brain className={`w-4 h-4 mt-0.5 shrink-0 ${matcherEngine === 'neural' ? 'text-cyan-400' : 'text-slate-400'}`} />
                 <div>
                   <div className="text-xs font-bold flex items-center gap-1.5">
-                    <span>Neural AI Matching</span>
-                    <span className="text-[9px] font-mono px-1.5 py-0.2 rounded bg-cyan-500/20 text-cyan-300 border border-cyan-500/30">
-                      Recommended
-                    </span>
+                    <span>Neural-Assisted SfM</span>
                   </div>
                   <div className="text-[10px] text-slate-400 mt-0.5">
-                    Cross-lighting, wide-angle & semantic landmark matching with 3D camera pose estimation
+                    Combines AI cross-lighting hints with geometric RANSAC verification &amp; Bundle Adjustment
                   </div>
                 </div>
               </button>
@@ -375,9 +372,14 @@ export const UploadModal: React.FC<UploadModalProps> = ({
               >
                 <Cpu className={`w-4 h-4 mt-0.5 shrink-0 ${matcherEngine === 'local' ? 'text-emerald-400' : 'text-slate-400'}`} />
                 <div>
-                  <div className="text-xs font-bold">Local Photogrammetry</div>
+                  <div className="text-xs font-bold flex items-center gap-1.5">
+                    <span>Real SfM (Local)</span>
+                    <span className="text-[9px] font-mono px-1.5 py-0.2 rounded bg-emerald-500/20 text-emerald-300 border border-emerald-500/30">
+                      Recommended
+                    </span>
+                  </div>
                   <div className="text-[10px] text-slate-400 mt-0.5">
-                    Offline illumination-normalized multi-scale gradient descriptors with mutual ratio check
+                    SIFT-like descriptors, Homography/Essential RANSAC, triangulation &amp; LM Bundle Adjustment
                   </div>
                 </div>
               </button>

@@ -34,10 +34,18 @@ export interface OverlapLink {
   correspondences?: PointCorrespondence[];
 }
 
+export interface ScenePlane {
+  normal: [number, number, number];
+  d: number; // plane equation: normal . X = d (facing camera: normal . fwd < 0)
+  medianDepth: number;
+  inlierCount: number;
+}
+
 export interface CameraPose {
   position: [number, number, number];
   rotation: [number, number, number]; // Euler [x, y, z] in radians
   target: [number, number, number];   // lookAt target
+  up?: [number, number, number];      // true SO(3) camera up vector (preserves roll)
   fov: number;                        // Field of view in degrees
   aspect: number;                     // Aspect ratio
 }
@@ -54,6 +62,9 @@ export interface SynthPhoto {
   neighbors: string[]; // IDs of spatially adjacent photos
   overlaps?: OverlapLink[]; // Real matched overlap metadata
   description?: string;
+  registered?: boolean;
+  scenePlane?: ScenePlane;
+  triangulatedPts?: Array<{ u: number; v: number; pos: [number, number, number] }>;
 }
 
 export interface TiePointObservation {
@@ -92,6 +103,10 @@ export interface SynthDataset {
     photoCount: number;
     reprojectionError: string;
     featuresMatched: number;
+    reprojectionErrorPx?: number | null;
+    triangulatedPoints?: number;
+    registeredCount?: number;
+    isPanorama?: boolean;
   };
 }
 

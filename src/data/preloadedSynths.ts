@@ -3,8 +3,55 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import { SynthDataset, SynthPhoto } from '../types/synth';
-import { reconstructPointCloud } from '../utils/featureDetection';
+import { CaptureMode, SynthDataset, SynthPhoto } from '../types/synth';
+import { computeCameraBasis } from '../utils/featureDetection';
+
+function srgbToLinear(c: number): number {
+  const cl = Math.max(0, Math.min(1, c));
+  return cl <= 0.04045 ? cl / 12.92 : Math.pow((cl + 0.055) / 1.055, 2.4);
+}
+
+/** Projects synthetic showcase keypoints solely for the 4 preloaded procedural canvas demos. */
+function buildDemoPointCloud(photos: SynthPhoto[], mode: CaptureMode) {
+  const pos: number[] = [];
+  const col: number[] = [];
+  let minX = Infinity, minY = Infinity, minZ = Infinity;
+  let maxX = -Infinity, maxY = -Infinity, maxZ = -Infinity;
+
+  photos.forEach((photo) => {
+    const { position, target, fov, aspect } = photo.pose;
+    const { fwdX, fwdY, fwdZ, rightX, rightY, rightZ, upX, upY, upZ, dist } = computeCameraBasis(position, target);
+    const halfTan = Math.tan(((fov || 50) * Math.PI) / 360);
+    photo.keypoints.forEach((kp) => {
+      const nx = (kp.x - 0.5) * 2;
+      const ny = (0.5 - kp.y) * 2;
+      let depth = dist;
+      if (mode === 'panorama') depth = 7.2 + (1 - Math.abs(ny)) * 0.5;
+      else if (mode === 'spin') depth = dist * 0.92 + Math.cos(kp.x * 10) * 0.16;
+      else if (mode === 'walk') depth = 4.8 + (0.65 - kp.y) * 2.5;
+      else if (mode === 'wall') depth = Math.max(3.5, Math.min(10, Math.abs(position[2] / (Math.abs(fwdZ) > 0.05 ? fwdZ : 1))));
+      const halfH = halfTan * depth;
+      const halfW = halfH * (aspect || 1.33);
+      const px = position[0] + fwdX * depth + rightX * (nx * halfW) + upX * (ny * halfH);
+      const py = position[1] + fwdY * depth + rightY * (nx * halfW) + upY * (ny * halfH);
+      const pz = position[2] + fwdZ * depth + rightZ * (nx * halfW) + upZ * (ny * halfH);
+      pos.push(px, py, pz);
+      col.push(srgbToLinear(kp.color[0]), srgbToLinear(kp.color[1]), srgbToLinear(kp.color[2]));
+      if (px < minX) minX = px; if (px > maxX) maxX = px;
+      if (py < minY) minY = py; if (py > maxY) maxY = py;
+      if (pz < minZ) minZ = pz; if (pz > maxZ) maxZ = pz;
+    });
+  });
+
+  return {
+    points: new Float32Array(pos),
+    pointColors: new Float32Array(col),
+    bounds: {
+      min: [minX === Infinity ? -8 : minX, minY === Infinity ? -2 : minY, minZ === Infinity ? -8 : minZ] as [number, number, number],
+      max: [maxX === -Infinity ? 8 : maxX, maxY === -Infinity ? 8 : maxY, maxZ === -Infinity ? 8 : maxZ] as [number, number, number],
+    },
+  };
+}
 
 // Helper to generate realistic high-resolution procedural photograph textures
 function createPhotoTextureCanvas(
@@ -357,7 +404,7 @@ export function createPreloadedSynths(): SynthDataset[] {
     });
   }
 
-  const sanMarcoRecon = reconstructPointCloud(sanMarcoPhotos, 'wall');
+  const sanMarcoRecon = buildDemoPointCloud(sanMarcoPhotos, 'wall');
 
   // 2. Vancouver Skyline Panorama (Empire Landmark Hotel)
   const vancouverPhotoCount = 12;
@@ -367,12 +414,10 @@ export function createPreloadedSynths(): SynthDataset[] {
 
   for (let i = 0; i < vancouverPhotoCount; i++) {
     const t = i / (vancouverPhotoCount - 1);
-    const yaw = startAngle + t * totalArc;
-    const radius = 0.8;
-    const posX = Math.sin(yaw) * radius;
-    const posZ = Math.cos(yaw) * radius;
-    const lookX = Math.sin(yaw) * 14;
-    const lookZ = Math.cos(yaw) * 14;
+    const theta = startAngle + t * totalArc;
+    // fwd = (sin(theta), 0, -cos(theta)) sweeps strictly LEFT -> RIGHT at nodal center
+    const lookX = Math.sin(theta) * 14;
+    const lookZ = -Math.cos(theta) * 14;
 
     const dataUrl = createPhotoTextureCanvas('Vancouver Harbor Panorama', 'vancouver', i, vancouverPhotoCount);
     const keypoints = generateSceneKeypoints('vancouver', i, vancouverPhotoCount, 200);
@@ -385,9 +430,10 @@ export function createPreloadedSynths(): SynthDataset[] {
       title: `Empire Landmark View #${i + 1}`,
       captureTime: `04:${20 + i * 2} PM`,
       pose: {
-        position: [posX, 1.8 + Math.sin(t * Math.PI) * 0.1, posZ],
-        rotation: [0, yaw, 0],
-        target: [lookX, 1.6, lookZ],
+        position: [0, 1.8, 0],
+        rotation: [0, theta, 0],
+        target: [lookX, 1.8, lookZ],
+        up: [0, 1, 0],
         fov: 48,
         aspect: 1.33,
       },
@@ -400,7 +446,7 @@ export function createPreloadedSynths(): SynthDataset[] {
     });
   }
 
-  const vancouverRecon = reconstructPointCloud(vancouverPhotos, 'panorama');
+  const vancouverRecon = buildDemoPointCloud(vancouverPhotos, 'panorama');
 
   // 3. Classical Roman Colonnade Walk
   const walkPhotoCount = 8;
@@ -436,7 +482,7 @@ export function createPreloadedSynths(): SynthDataset[] {
     });
   }
 
-  const walkRecon = reconstructPointCloud(walkPhotos, 'walk');
+  const walkRecon = buildDemoPointCloud(walkPhotos, 'walk');
 
   // 4. Classical Sculpture 360 Spin
   const spinPhotoCount = 10;
@@ -475,7 +521,7 @@ export function createPreloadedSynths(): SynthDataset[] {
     });
   }
 
-  const spinRecon = reconstructPointCloud(spinPhotos, 'spin');
+  const spinRecon = buildDemoPointCloud(spinPhotos, 'spin');
 
   return [
     {

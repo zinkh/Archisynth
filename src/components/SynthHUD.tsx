@@ -192,17 +192,35 @@ export const SynthHUD: React.FC<SynthHUDProps> = ({
             )}
           </div>
 
-          {/* Responsive single-line stats strip — never collides with Zone 3 */}
+          {/* Responsive single-line stats strip — honest real SfM metrics */}
           <div className="hidden xl:flex items-center gap-1.5 text-[11px] text-slate-400 bg-slate-900/60 px-2.5 py-1.5 rounded-xl border border-white/5 whitespace-nowrap shrink-0">
             <span className="text-white font-mono tabular-nums">{currentDataset.stats.pointCount.toLocaleString()} pts</span>
             <span>·</span>
-            <span className="text-white font-mono tabular-nums">{currentDataset.photos.length}p</span>
+            <span className="text-white font-mono tabular-nums">
+              {currentDataset.stats.registeredCount !== undefined &&
+              currentDataset.stats.registeredCount < currentDataset.photos.length
+                ? `${currentDataset.stats.registeredCount}/${currentDataset.photos.length} reg`
+                : `${currentDataset.photos.length}p`}
+            </span>
             <span className="hidden 2xl:inline">·</span>
-            <span className="hidden 2xl:inline text-emerald-400 font-mono tabular-nums">Err {currentDataset.stats.reprojectionError}</span>
+            <span
+              className={`hidden 2xl:inline font-mono tabular-nums ${
+                currentDataset.stats.reprojectionError === '—'
+                  ? 'text-slate-500'
+                  : (currentDataset.stats.reprojectionErrorPx ?? 99) <= 2.0
+                    ? 'text-emerald-400'
+                    : (currentDataset.stats.reprojectionErrorPx ?? 99) <= 6.0
+                      ? 'text-amber-300'
+                      : 'text-rose-400'
+              }`}
+              title="True RMS pixel reprojection error (at 1200px width)"
+            >
+              RMS {currentDataset.stats.reprojectionError}
+            </span>
             <span className="hidden 2xl:inline">·</span>
             <div className="hidden 2xl:flex items-center gap-1 capitalize text-slate-300">
               {getModeIcon(currentDataset.captureMode)}
-              <span>{currentDataset.captureMode}</span>
+              <span>{currentDataset.stats.isPanorama ? 'Nodal Pano' : currentDataset.captureMode}</span>
             </div>
             {(currentDataset.tiePoints?.length || 0) > 0 && (
               <>
